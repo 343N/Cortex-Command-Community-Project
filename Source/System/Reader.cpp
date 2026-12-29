@@ -3,10 +3,40 @@
 #include "PresetMan.h"
 #include "SettingsMan.h"
 #include "System.h"
+#include "LoadingProfiler.h"
+#include "PrefetchedFileCache.h"
 
 #include <fstream>
+#include <sstream>
+#include <vector>
 
 using namespace RTE;
+
+namespace {
+	/// Opens a file as an in-memory stream, taking its contents from the prefetched file cache if they're there, otherwise reading them from disk.
+	/// Reading is done character by character, which is much faster from memory than from a file stream, since file streams lock the file on every read operation.
+	/// Line endings are converted the same way a file stream opened in text mode would, so parsing behaves exactly the same as reading from a file stream.
+	/// @param filePath The path of the file to open.
+	/// @return The in-memory stream. Its failbit is set if the file couldn't be read.
+	std::unique_ptr<std::istream> OpenFileAsMemoryStream(const std::string& filePath) {
+		std::vector<char> fileData;
+		if (!PrefetchedFileCache::Take(filePath, fileData) && !System::ReadWholeFile(filePath, fileData)) {
+			auto failedStream = std::make_unique<std::istringstream>();
+			failedStream->setstate(std::ios::failbit);
+			return failedStream;
+		}
+
+		std::string fileContents;
+		fileContents.reserve(fileData.size());
+		for (size_t i = 0; i < fileData.size(); ++i) {
+			if (fileData[i] == '\r' && i + 1 < fileData.size() && fileData[i + 1] == '\n') {
+				continue;
+			}
+			fileContents.push_back(fileData[i]);
+		}
+		return std::make_unique<std::istringstream>(std::move(fileContents));
+	}
+} // namespace
 
 void Reader::Clear() {
 	m_Stream = nullptr;
@@ -42,6 +72,7 @@ int Reader::Create(const std::string& fileName, bool overwrites, const ProgressC
 	if (fileName.empty()) {
 		return -1;
 	}
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniFileOpening);
 
 	if (m_NonModulePath) {
 		m_FilePath = std::filesystem::path(fileName).generic_string();
@@ -57,7 +88,7 @@ int Reader::Create(const std::string& fileName, bool overwrites, const ProgressC
 		m_DataModuleID = g_PresetMan.GetModuleID(m_DataModuleName);
 	}
 
-	return Create(std::make_unique<std::ifstream>(m_FilePath), overwrites, progressCallback, failOK);
+	return Create(OpenFileAsMemoryStream(m_FilePath), overwrites, progressCallback, failOK);
 }
 
 int Reader::Create(std::unique_ptr<std::istream>&& stream, bool overwrites, const ProgressCallback& progressCallback, bool failOK) {
@@ -91,17 +122,18 @@ std::string Reader::WholeFileAsString() const {
 }
 
 std::string Reader::ReadLine() {
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 	DiscardEmptySpace();
 
 	std::string retString;
 	char temp;
-	char peek = static_cast<char>(m_Stream->peek());
+	char peek = static_cast<char>(PeekChar());
 
 	while (peek != '\n' && peek != '\r' && peek != '\t') {
-		temp = static_cast<char>(m_Stream->get());
+		temp = static_cast<char>(GetChar());
 
 		// Check for line comment "//"
-		if (peek == '/' && m_Stream->peek() == '/') {
+		if (peek == '/' && PeekChar() == '/') {
 			m_Stream->unget();
 			break;
 		}
@@ -114,12 +146,13 @@ std::string Reader::ReadLine() {
 		}
 
 		retString.append(1, temp);
-		peek = static_cast<char>(m_Stream->peek());
+		peek = static_cast<char>(PeekChar());
 	}
 	return TrimString(retString);
 }
 
 std::string Reader::ReadPropName() {
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 	DiscardEmptySpace();
 
 	std::string retString;
@@ -127,16 +160,16 @@ std::string Reader::ReadPropName() {
 	char peek;
 
 	while (true) {
-		peek = static_cast<char>(m_Stream->peek());
+		peek = static_cast<char>(PeekChar());
 		if (peek == '=') {
-			m_Stream->ignore(1);
+			IgnoreChar();
 			break;
 		}
 		if (peek == '\n' || peek == '\r' || peek == '\t') {
 			ReportError("Property name wasn't followed by a value");
 		}
 
-		temp = static_cast<char>(m_Stream->get());
+		temp = static_cast<char>(GetChar());
 		if (m_Stream->eof()) {
 			EndIncludeFile();
 			break;
@@ -169,6 +202,7 @@ std::string Reader::ReadPropName() {
 }
 
 std::string Reader::ReadPropValue() {
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 	std::string fullLine = ReadLine();
 	size_t valuePos = fullLine.find_first_of('=');
 	std::string propValue = (valuePos == std::string::npos) ? fullLine : fullLine.substr(valuePos + 1);
@@ -176,6 +210,7 @@ std::string Reader::ReadPropValue() {
 }
 
 bool Reader::NextProperty() {
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 	if (!DiscardEmptySpace() || m_EndOfStreams) {
 		return false;
 	}
@@ -199,13 +234,14 @@ std::string Reader::TrimString(const std::string& stringToTrim) const {
 }
 
 bool Reader::DiscardEmptySpace() {
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 	char peek;
 	int indent = 0;
 	int leadingSpaceCount = 0;
 	bool discardedLine = false;
 
 	while (true) {
-		peek = static_cast<char>(m_Stream->peek());
+		peek = static_cast<char>(PeekChar());
 
 		// If we have hit the end and don't have any files to resume, then quit and indicate that
 		if (m_Stream->eof()) {
@@ -219,11 +255,11 @@ bool Reader::DiscardEmptySpace() {
 		// Discard spaces
 		if (peek == ' ') {
 			leadingSpaceCount++;
-			m_Stream->ignore(1);
+			IgnoreChar();
 			// Discard tabs, and count them
 		} else if (peek == '\t') {
 			indent++;
-			m_Stream->ignore(1);
+			IgnoreChar();
 			// Discard newlines and reset the tab count for the new line, also count the lines
 		} else if (peek == '\n' || peek == '\r') {
 			// So we don't count lines twice when there are both newline and carriage return at the end of lines
@@ -237,33 +273,33 @@ bool Reader::DiscardEmptySpace() {
 			indent = 0;
 			leadingSpaceCount = 0;
 			discardedLine = true;
-			m_Stream->ignore(1);
+			IgnoreChar();
 
 			// Comment line?
-		} else if (m_Stream->peek() == '/') {
-			char temp = static_cast<char>(m_Stream->get());
+		} else if (PeekChar() == '/') {
+			char temp = static_cast<char>(GetChar());
 
 			// Confirm that it's a comment line, if so discard it and continue
-			if (m_Stream->peek() == '/') {
-				while (m_Stream->peek() != '\n' && m_Stream->peek() != '\r' && !m_Stream->eof()) {
-					m_Stream->ignore(1);
+			if (PeekChar() == '/') {
+				while (PeekChar() != '\n' && PeekChar() != '\r' && !m_Stream->eof()) {
+					IgnoreChar();
 				}
 				// Block comment
-			} else if (m_Stream->peek() == '*') {
+			} else if (PeekChar() == '*') {
 				int openBlockComments = 1;
 				m_BlockCommentOpenTagLines.emplace(m_CurrentLine);
 
 				char temp2 = 0;
 				while (openBlockComments > 0 && !m_Stream->eof()) {
-					temp2 = static_cast<char>(m_Stream->get());
+					temp2 = static_cast<char>(GetChar());
 					if (temp2 == '\n') {
 						++m_CurrentLine;
 					}
 
 					// Find the matching close tag.
-					if (!(temp2 == '*' && m_Stream->peek() == '/')) {
+					if (!(temp2 == '*' && PeekChar() == '/')) {
 						// Check if a nested block comment open tag.
-						if (temp2 == '/' && m_Stream->peek() == '*') {
+						if (temp2 == '/' && PeekChar() == '*') {
 							openBlockComments++;
 							m_BlockCommentOpenTagLines.emplace(m_CurrentLine);
 						}
@@ -274,7 +310,7 @@ bool Reader::DiscardEmptySpace() {
 				}
 				// Discard that final '/'.
 				if (!m_Stream->eof()) {
-					m_Stream->ignore(1);
+					IgnoreChar();
 				} else if (openBlockComments > 0) {
 					ReportError("File stream ended with an open block comment!\nCouldn't find closing tag for block comment opened on line " + std::to_string(m_BlockCommentOpenTagLines.top()) + ".\n");
 				}
@@ -328,7 +364,10 @@ bool Reader::StartIncludeFile() {
 	m_StreamStack.push(StreamInfo(m_Stream.release(), m_FilePath, m_CurrentLine, m_PreviousIndent));
 
 	m_FilePath = includeFilePath;
-	m_Stream = std::make_unique<std::ifstream>(m_FilePath);
+	{
+		LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniFileOpening);
+		m_Stream = OpenFileAsMemoryStream(m_FilePath);
+	}
 
 	if (m_Stream->fail() || !System::PathExistsCaseSensitive(includeFilePath)) {
 		// Backpedal and set up to read the next property in the old stream

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <unordered_set>
 #include <source_location>
 #include <filesystem> // only one use of std::filesystem::file_time_type
@@ -63,9 +64,9 @@ namespace RTE {
 		/// @return String containing the zipped RTE module extension.
 		static const std::string& GetZippedModulePackageExtension() { return s_ZippedModulePackageExtension; }
 
-		/// Create a directory.
+		/// Create a directory, along with any missing parent directories.
 		/// @param path Path to create.
-		/// @return Returns 0 if successful.
+		/// @return Returns true if a directory was created.
 		static bool MakeDirectory(const std::string& pathToMake);
 #pragma endregion
 
@@ -82,6 +83,20 @@ namespace RTE {
 		/// @param pathToCheck The path to check.
 		/// @return Whether the file exists.
 		static bool PathExistsCaseSensitive(const std::string& pathToCheck);
+
+		/// Reads the entire contents of a file into memory.
+		/// @param filePath The path of the file to read.
+		/// @param outFileData The vector to fill with the file's contents.
+		/// @return Whether the file was opened and read successfully.
+		static bool ReadWholeFile(const std::string& filePath, std::vector<char>& outFileData);
+
+		/// Gets how long the initial scan of the working directory for case sensitive path checking took.
+		/// @return The duration of the working tree scan, or zero if it hasn't happened.
+		static std::chrono::steady_clock::duration GetWorkingTreeScanTime() { return s_WorkingTreeScanTime; }
+
+		/// Gets the number of file path hashes stored for case sensitive path checking.
+		/// @return The number of entries in the working tree.
+		static size_t GetWorkingTreeSize() { return s_WorkingTree.size(); }
 #pragma endregion
 
 #pragma region Command - Line Interface
@@ -134,8 +149,9 @@ namespace RTE {
 		static bool s_ExternalModuleValidation; //!< Whether to run the program in a special mode where it will immediately quit without any messages after either successful loading of all modules or aborting during loading. For use by an external tool.
 		static std::string s_ThisExePathAndName; //!< String containing the absolute path to this executable. Used for relaunching via abort message.
 		static std::string s_WorkingDirectory; //!< String containing the absolute path to current working directory.
-		static std::vector<size_t> s_WorkingTree; //!< Vector of the hashes of all file paths in the working directory.
+		static std::unordered_set<size_t> s_WorkingTree; //!< Set of the hashes of all file paths in the working directory.
 		static std::filesystem::file_time_type s_ProgramStartTime; //!< Low precision time point of program start for checking if a file was created after starting.
+		static std::chrono::steady_clock::duration s_WorkingTreeScanTime; //!< How long the initial scan of the working directory took.
 
 		static bool s_CaseSensitive; //!< Whether case sensitivity is enforced when checking for file existence.
 		static const std::string s_DataDirectory; //!< String containing the folder name of the game data directory.

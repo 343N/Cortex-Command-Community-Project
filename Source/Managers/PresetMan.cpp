@@ -17,8 +17,69 @@
 #include "LoadingScreen.h"
 #include "SettingsMan.h"
 #include "System.h"
+#include "LoadingProfiler.h"
+#include "PrefetchedFileCache.h"
+#include "ThreadMan.h"
+
+#include <algorithm>
+#include <atomic>
+#include <format>
+#include <memory>
+#include <system_error>
+#include <unordered_map>
+#include <vector>
 
 using namespace RTE;
+
+namespace {
+	/// Counts of what was read by module file prefetching, shared between the background prefetch tasks.
+	struct ModulePrefetchStats {
+		std::atomic<uint64_t> FileCount = 0; //!< Number of files read.
+		std::atomic<uint64_t> ByteCount = 0; //!< Total size of the files read, in bytes.
+	};
+
+	/// Reads all the files of a module that are read during module loading (INIs, Lua scripts and images) on background threads and discards their contents.
+	/// This warms the OS file cache, so the files are read from memory instead of disk when the module is loaded. Reading many files in parallel is much faster than the main thread reading them one at a time.
+	/// @param moduleDirectory The directory of the module to prefetch.
+	/// @param prefetchStats The stats to add the read files to.
+	/// Uses the priority thread pool, since it has the most threads and nothing else uses it during module loading. Reading files is mostly spent waiting on the disk, so more threads means more parallel reads.
+	void PrefetchModuleFiles(const std::string& moduleDirectory, const std::shared_ptr<ModulePrefetchStats>& prefetchStats) {
+		g_ThreadMan.GetPriorityThreadPool().push_task([moduleDirectory, prefetchStats]() {
+			// Prefetching is best-effort, so any errors are ignored. Exceptions must not escape a thread pool task.
+			try {
+				std::error_code errorCode;
+				for (std::filesystem::recursive_directory_iterator directoryIterator(moduleDirectory, errorCode), end; !errorCode && directoryIterator != end; directoryIterator.increment(errorCode)) {
+					if (!directoryIterator->is_regular_file(errorCode)) {
+						continue;
+					}
+					std::string fileExtension = directoryIterator->path().extension().generic_string();
+					std::transform(fileExtension.begin(), fileExtension.end(), fileExtension.begin(), ::tolower);
+					if (fileExtension != ".ini" && fileExtension != ".lua" && fileExtension != ".png" && fileExtension != ".bmp") {
+						continue;
+					}
+					// Each file gets its own task, so the files are read in parallel by all the threads in the pool.
+					g_ThreadMan.GetPriorityThreadPool().push_task([filePath = directoryIterator->path().generic_string(), keepInMemory = fileExtension == ".png" || fileExtension == ".ini", prefetchStats]() {
+						try {
+							std::vector<char> fileData;
+							if (System::ReadWholeFile(filePath, fileData)) {
+								prefetchStats->FileCount++;
+								prefetchStats->ByteCount += fileData.size();
+
+								// PNGs and INIs are kept in memory, so ContentFile and Reader can use them without reading them from disk again. Other files are only read to get them into the OS file cache.
+								const std::string& workingDirectory = System::GetWorkingDirectory();
+								if (keepInMemory && filePath.starts_with(workingDirectory)) {
+									PrefetchedFileCache::Add(filePath.substr(workingDirectory.length()), std::move(fileData));
+								}
+							}
+						} catch (...) {
+						}
+					});
+				}
+			} catch (...) {
+			}
+		});
+	}
+} // namespace
 
 const std::array<std::string, 10> PresetMan::c_OfficialModules = {"Base.rte", "Coalition.rte", "Imperatus.rte", "Techion.rte", "Dummy.rte", "Ronin.rte", "Browncoats.rte", "Uzira.rte", "MuIlaak.rte", "Missions.rte"};
 const std::array<std::pair<std::string, std::string>, 3> PresetMan::c_UserdataModules = {{{c_UserScenesModuleName, "User Scenes"},
@@ -117,25 +178,36 @@ bool PresetMan::LoadDataModule(const std::string& moduleName, bool official, boo
 bool PresetMan::LoadAllDataModules() {
 	auto moduleLoadTimerStart = std::chrono::steady_clock::now();
 
+	// Profile module loading to help diagnose loading performance. Profiling is disabled again however this function returns.
+	LoadingProfiler::Enable();
+	struct ProfilerDisabler {
+		~ProfilerDisabler() { LoadingProfiler::Disable(); }
+	} profilerDisabler;
+	const LoadingProfiler::Totals profilerTotalsAtStart = LoadingProfiler::GetTotals();
+
+	// Cache Lua script file contents while loading, since the same scripts are run in multiple Lua states and would otherwise be read from disk each time. The cache is disabled and cleared again however this function returns.
+	g_LuaMan.SetScriptFileCachingEnabled(true);
+	struct ScriptFileCacheDisabler {
+		~ScriptFileCacheDisabler() { g_LuaMan.SetScriptFileCachingEnabled(false); }
+	} scriptFileCacheDisabler;
+
+	// Keep prefetched image and INI files in memory while loading, so they don't have to be read from disk when loaded. The cache is disabled and cleared again however this function returns.
+	PrefetchedFileCache::SetEnabled(true);
+	struct PrefetchedFileCacheDisabler {
+		~PrefetchedFileCacheDisabler() { PrefetchedFileCache::SetEnabled(false); }
+	} prefetchedFileCacheDisabler;
+
 	// Destroy any possible loaded modules
 	Destroy();
 
 	FindAndExtractZippedModules();
 
-	// Load all the official modules first!
-	for (const std::string& officialModule: c_OfficialModules) {
-		if (!LoadDataModule(officialModule, true, false, LoadingScreen::LoadingSplashProgressReport)) {
-			return false;
-		}
-	}
-
 	// If a single module is specified, skip loading all other unofficial modules and load specified module only.
-	if (!m_SingleModuleToLoad.empty() && !IsModuleOfficial(m_SingleModuleToLoad)) {
-		if (!LoadDataModule(m_SingleModuleToLoad, false, false, LoadingScreen::LoadingSplashProgressReport)) {
-			g_ConsoleMan.PrintString("ERROR: Failed to load DataModule \"" + m_SingleModuleToLoad + "\"! Only official modules were loaded!");
-			return false;
-		}
-	} else {
+	bool loadSingleModule = !m_SingleModuleToLoad.empty() && !IsModuleOfficial(m_SingleModuleToLoad);
+
+	// Gather the unofficial modules up front so the total number of modules to load is known for the overall progress report.
+	std::vector<std::string> unofficialModuleNames;
+	if (!loadSingleModule) {
 		std::vector<std::filesystem::directory_entry> modDirectoryFolders;
 		const std::string modDirectory = System::GetWorkingDirectory() + System::GetModDirectory();
 		std::copy_if(std::filesystem::directory_iterator(modDirectory), std::filesystem::directory_iterator(), std::back_inserter(modDirectoryFolders),
@@ -147,12 +219,102 @@ bool PresetMan::LoadAllDataModules() {
 			if (directoryEntryPath.ends_with(".rte")) {
 				std::string moduleName = directoryEntryPath.substr(directoryEntryPath.find_last_of('/') + 1, std::string::npos);
 				if (!g_SettingsMan.IsModDisabled(moduleName) && !IsModuleOfficial(moduleName) && !IsModuleUserdata(moduleName)) {
-					int moduleID = GetModuleID(moduleName);
-					// NOTE: LoadDataModule can return false (especially since it may try to load already loaded modules, which is okay) and shouldn't cause stop, so we can ignore its return value here.
-					if (moduleID < 0 || moduleID >= GetOfficialModuleCount()) {
-						LoadDataModule(moduleName, false, false, LoadingScreen::LoadingSplashProgressReport);
-					}
+					unofficialModuleNames.emplace_back(moduleName);
 				}
+			}
+		}
+	}
+
+	size_t totalModuleCount = c_OfficialModules.size() + (loadSingleModule ? 1 : unofficialModuleNames.size() + c_UserdataModules.size());
+	size_t currentModuleNumber = 0;
+	auto toMilliseconds = [](std::chrono::steady_clock::duration duration) { return std::chrono::duration<double, std::milli>(duration).count(); };
+
+	// The order modules will be loaded in, so their files can be prefetched ahead of loading them.
+	std::vector<std::string> moduleLoadOrder(c_OfficialModules.begin(), c_OfficialModules.end());
+	if (loadSingleModule) {
+		moduleLoadOrder.emplace_back(m_SingleModuleToLoad);
+	} else {
+		moduleLoadOrder.insert(moduleLoadOrder.end(), unofficialModuleNames.begin(), unofficialModuleNames.end());
+		for (const auto& [userdataModuleName, userdataModuleFriendlyName]: c_UserdataModules) {
+			moduleLoadOrder.emplace_back(userdataModuleName);
+		}
+	}
+
+	// Prefetch the files of upcoming modules on background threads, staying this many modules ahead of the module being loaded, so their files are already in the OS file cache when they're loaded.
+	// Staying only a limited number of modules ahead keeps the prefetched files from being evicted from the cache before they're used.
+	constexpr size_t modulePrefetchDistance = 10;
+	auto modulePrefetchStats = std::make_shared<ModulePrefetchStats>();
+	size_t nextModuleToPrefetch = 0;
+	auto prefetchUpcomingModules = [this, &moduleLoadOrder, &modulePrefetchStats, &nextModuleToPrefetch](size_t currentModuleIndex) {
+		for (; nextModuleToPrefetch < moduleLoadOrder.size() && nextModuleToPrefetch <= currentModuleIndex + modulePrefetchDistance; ++nextModuleToPrefetch) {
+			PrefetchModuleFiles(System::GetWorkingDirectory() + GetFullModulePath(moduleLoadOrder[nextModuleToPrefetch]), modulePrefetchStats);
+		}
+	};
+
+	// Gets the indices of the profiler sections that were entered between two snapshots, sorted by the time spent in them, largest first.
+	auto getSortedProfilerSections = [](const LoadingProfiler::Totals& before, const LoadingProfiler::Totals& after) {
+		std::vector<size_t> sectionIndices;
+		for (size_t sectionIndex = 0; sectionIndex < LoadingProfiler::c_SectionCount; ++sectionIndex) {
+			if (after.Calls[sectionIndex] > before.Calls[sectionIndex]) {
+				sectionIndices.emplace_back(sectionIndex);
+			}
+		}
+		std::sort(sectionIndices.begin(), sectionIndices.end(), [&before, &after](size_t lhs, size_t rhs) { return (after.Time[lhs] - before.Time[lhs]) > (after.Time[rhs] - before.Time[rhs]); });
+		return sectionIndices;
+	};
+
+	// Loads a module while reporting the overall progress, then appends how long the module took to load to the report line and writes it to the loading logs, along with the profiled time of each part of loading.
+	auto loadDataModuleWithProgressReport = [this, &totalModuleCount, &currentModuleNumber, &toMilliseconds, &getSortedProfilerSections, &prefetchUpcomingModules](const std::string& moduleName, bool official, bool userdata) {
+		++currentModuleNumber;
+		prefetchUpcomingModules(currentModuleNumber - 1);
+		std::string reportString = "Loading Mod " + std::to_string(currentModuleNumber) + " of " + std::to_string(totalModuleCount) + ": " + moduleName;
+		LoadingScreen::LoadingSplashOverallProgressReport(reportString, true);
+
+		const LoadingProfiler::Totals profilerTotalsBefore = LoadingProfiler::GetTotals();
+		auto singleModuleLoadTimerStart = std::chrono::steady_clock::now();
+		bool loadResult = false;
+		{
+			// Anything not covered by a more specific profiler section during loading counts towards this one.
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::Other);
+			loadResult = LoadDataModule(moduleName, official, userdata, LoadingScreen::LoadingSplashProgressReport);
+		}
+		// Free any prefetched files of this module that weren't used while loading it, e.g. images that aren't referenced by any preset.
+		PrefetchedFileCache::RemoveDirectory(GetFullModulePath(moduleName) + "/");
+		std::chrono::milliseconds singleModuleLoadElapsedTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - singleModuleLoadTimerStart);
+		const LoadingProfiler::Totals profilerTotalsAfter = LoadingProfiler::GetTotals();
+
+		reportString += " - done in " + std::to_string(singleModuleLoadElapsedTime.count()) + "ms";
+		LoadingScreen::LoadingSplashOverallProgressReport(reportString, false);
+
+		std::string logString = reportString;
+		for (size_t sectionIndex: getSortedProfilerSections(profilerTotalsBefore, profilerTotalsAfter)) {
+			logString += std::format(" | {} {:.1f}ms", LoadingProfiler::GetSectionName(static_cast<LoadingProfiler::Section>(sectionIndex)), toMilliseconds(profilerTotalsAfter.Time[sectionIndex] - profilerTotalsBefore.Time[sectionIndex]));
+			if (static_cast<LoadingProfiler::Section>(sectionIndex) != LoadingProfiler::Section::Other) {
+				logString += std::format(" ({})", profilerTotalsAfter.Calls[sectionIndex] - profilerTotalsBefore.Calls[sectionIndex]);
+			}
+		}
+		LoadingScreen::WriteToLoadingLogs(logString);
+		return loadResult;
+	};
+
+	// Load all the official modules first!
+	for (const std::string& officialModule: c_OfficialModules) {
+		if (!loadDataModuleWithProgressReport(officialModule, true, false)) {
+			return false;
+		}
+	}
+
+	if (loadSingleModule) {
+		if (!loadDataModuleWithProgressReport(m_SingleModuleToLoad, false, false)) {
+			g_ConsoleMan.PrintString("ERROR: Failed to load DataModule \"" + m_SingleModuleToLoad + "\"! Only official modules were loaded!");
+			return false;
+		}
+	} else {
+		for (const std::string& moduleName: unofficialModuleNames) {
+			int moduleID = GetModuleID(moduleName);
+			// NOTE: LoadDataModule can return false (especially since it may try to load already loaded modules, which is okay) and shouldn't cause stop, so we can ignore its return value here.
+			if (moduleID < 0 || moduleID >= GetOfficialModuleCount()) {
+				loadDataModuleWithProgressReport(moduleName, false, false);
 			}
 		}
 
@@ -162,11 +324,59 @@ bool PresetMan::LoadAllDataModules() {
 				bool scanContentsAndIgnoreMissing = userdataModuleName == c_UserScenesModuleName;
 				DataModule::CreateOnDiskAsUserdata(userdataModuleName, userdataModuleFriendlyName, scanContentsAndIgnoreMissing, scanContentsAndIgnoreMissing);
 			}
-			if (!LoadDataModule(userdataModuleName, false, true, LoadingScreen::LoadingSplashProgressReport)) {
+			if (!loadDataModuleWithProgressReport(userdataModuleName, false, true)) {
 				return false;
 			}
 		}
 	}
+
+	// Write out a summary of where all the module loading time went.
+	const std::chrono::steady_clock::duration allModulesLoadTime = std::chrono::steady_clock::now() - moduleLoadTimerStart;
+	const LoadingProfiler::Totals& profilerTotals = LoadingProfiler::GetTotals();
+	LoadingScreen::WriteToLoadingLogs("");
+	LoadingScreen::WriteToLoadingLogs(std::format("All modules loaded in {:.0f}ms. Profile of all modules (exclusive time, largest first):", toMilliseconds(allModulesLoadTime)));
+
+	// Time spent outside of any profiler section (e.g. between module loads) is added to the Other section, so all sections add up to the total load time.
+	LoadingProfiler::Totals summaryTotals = profilerTotals;
+	std::chrono::steady_clock::duration totalProfiledTime = std::chrono::steady_clock::duration::zero();
+	for (size_t sectionIndex = 0; sectionIndex < LoadingProfiler::c_SectionCount; ++sectionIndex) {
+		totalProfiledTime += profilerTotals.Time[sectionIndex] - profilerTotalsAtStart.Time[sectionIndex];
+	}
+	summaryTotals.Time[static_cast<size_t>(LoadingProfiler::Section::Other)] += allModulesLoadTime - totalProfiledTime;
+
+	for (size_t sectionIndex: getSortedProfilerSections(profilerTotalsAtStart, summaryTotals)) {
+		const std::chrono::steady_clock::duration sectionTime = summaryTotals.Time[sectionIndex] - profilerTotalsAtStart.Time[sectionIndex];
+		const double sectionPercentage = 100.0 * toMilliseconds(sectionTime) / toMilliseconds(allModulesLoadTime);
+		if (static_cast<LoadingProfiler::Section>(sectionIndex) == LoadingProfiler::Section::Other) {
+			LoadingScreen::WriteToLoadingLogs(std::format("\t{:<28} {:>10.1f}ms {:>6.1f}%", LoadingProfiler::GetSectionName(LoadingProfiler::Section::Other), toMilliseconds(sectionTime), sectionPercentage));
+		} else {
+			const uint64_t sectionCalls = summaryTotals.Calls[sectionIndex] - profilerTotalsAtStart.Calls[sectionIndex];
+			LoadingScreen::WriteToLoadingLogs(std::format("\t{:<28} {:>10.1f}ms {:>6.1f}% {:>10} calls {:>10.1f}us/call", LoadingProfiler::GetSectionName(static_cast<LoadingProfiler::Section>(sectionIndex)), toMilliseconds(sectionTime),
+			                                              sectionPercentage, sectionCalls, 1000.0 * toMilliseconds(sectionTime) / static_cast<double>(sectionCalls)));
+		}
+	}
+	// Compare the number of Lua script runs to the number of unique scripts, to show how much is spent on running the same scripts again in different Lua states.
+	const std::unordered_map<std::string, uint32_t>& luaScriptRunCounts = LoadingProfiler::GetLuaScriptRunCounts();
+	uint64_t totalLuaScriptRuns = 0;
+	for (const auto& [scriptPath, runCount]: luaScriptRunCounts) {
+		totalLuaScriptRuns += runCount;
+	}
+	const size_t uniqueLuaScripts = luaScriptRunCounts.size();
+	LoadingScreen::WriteToLoadingLogs(std::format("Lua script runs: {} runs of {} unique script files ({} repeat runs read from the script file cache, {:.1f} runs per script on average). Most run:", totalLuaScriptRuns, uniqueLuaScripts, totalLuaScriptRuns - uniqueLuaScripts,
+	                                              uniqueLuaScripts > 0 ? static_cast<double>(totalLuaScriptRuns) / static_cast<double>(uniqueLuaScripts) : 0.0));
+
+	std::vector<std::pair<std::string, uint32_t>> mostRunLuaScripts(luaScriptRunCounts.begin(), luaScriptRunCounts.end());
+	const size_t mostRunLuaScriptsToList = std::min<size_t>(5, mostRunLuaScripts.size());
+	std::partial_sort(mostRunLuaScripts.begin(), mostRunLuaScripts.begin() + mostRunLuaScriptsToList, mostRunLuaScripts.end(), [](const auto& lhs, const auto& rhs) { return lhs.second > rhs.second; });
+	for (size_t i = 0; i < mostRunLuaScriptsToList; ++i) {
+		LoadingScreen::WriteToLoadingLogs(std::format("\t{:>6} runs: {}", mostRunLuaScripts[i].second, mostRunLuaScripts[i].first));
+	}
+
+	LoadingScreen::WriteToLoadingLogs(std::format("Background prefetch: read {} files ({:.1f} MB) of {} modules on {} threads, staying {} modules ahead of loading", modulePrefetchStats->FileCount.load(), static_cast<double>(modulePrefetchStats->ByteCount.load()) / 1e6, nextModuleToPrefetch,
+	                                              g_ThreadMan.GetPriorityThreadPool().get_thread_count(), modulePrefetchDistance));
+	LoadingScreen::WriteToLoadingLogs(std::format("Prefetched file cache (PNGs and INIs): {} files taken from memory, {} read from disk instead, peak cache size {:.1f} MB", PrefetchedFileCache::GetHitCount(), PrefetchedFileCache::GetMissCount(),
+	                                              static_cast<double>(PrefetchedFileCache::GetPeakCachedByteCount()) / 1e6));
+	LoadingScreen::WriteToLoadingLogs(std::format("Working tree scan at startup (not included above): {:.1f}ms, {} entries", toMilliseconds(System::GetWorkingTreeScanTime()), System::GetWorkingTreeSize()));
 
 	if (g_SettingsMan.IsMeasuringModuleLoadTime()) {
 		std::chrono::milliseconds moduleLoadElapsedTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - moduleLoadTimerStart);
@@ -356,14 +566,16 @@ const Entity* PresetMan::GetEntityPreset(Reader& reader) {
 		// Get this before reading entity, since if it's the last one in its datafile, the stream will show the parent file instead
 		std::string entityFilePath = reader.GetCurrentFilePath();
 
+		bool presetTookOwnership = false;
+
 		// Try to read in the preset instance's data from the reader
 		if (pNewInstance && pNewInstance->Create(reader, false) < 0) {
 			// Abort loading if we can't create entity and it's not in a module that allows ignoring missing items.
 			if (!g_PresetMan.GetDataModule(whichModule)->GetIgnoreMissingItems())
 				RTEAbort("Reading of a preset instance \"" + pNewInstance->GetPresetName() + "\" of class " + pNewInstance->GetClassName() + " failed in file " + reader.GetCurrentFilePath() + ", shortly before line #" + reader.GetCurrentFileLine());
 		} else if (pNewInstance) {
-			// Try to add the instance to the collection
-			m_pDataModules[whichModule]->AddEntityPreset(pNewInstance, reader.GetPresetOverwriting(), entityFilePath);
+			// Try to add the instance to the collection. The read-in instance isn't used after this, so let the module keep it directly instead of making a copy of it.
+			m_pDataModules[whichModule]->AddEntityPreset(pNewInstance, reader.GetPresetOverwriting(), entityFilePath, &presetTookOwnership);
 
 			// Regardless of whether there was a collision or not, use whatever now exists in the instance map of that class and name
 			pReturnPreset = m_pDataModules[whichModule]->GetEntityPreset(pNewInstance->GetClassName(), pNewInstance->GetPresetName());
@@ -374,8 +586,10 @@ const Entity* PresetMan::GetEntityPreset(Reader& reader) {
 					pReturnPreset = m_pDataModules[i]->GetEntityPreset(pNewInstance->GetClassName(), pNewInstance->GetPresetName());
 			}
 		}
-		// Get rid of the read-in instance as its copy is now either added to the map, or discarded as there already was somehting in there of the same name.
-		delete pNewInstance;
+		// Get rid of the read-in instance, unless the module took it as the preset itself. Otherwise its copy is now either added to the map, or discarded as there already was something in there of the same name.
+		if (!presetTookOwnership) {
+			delete pNewInstance;
+		}
 		pNewInstance = 0;
 	} else
 		pReturnPreset = 0;
@@ -909,11 +1123,18 @@ Actor* PresetMan::GetLoadout(std::string loadoutName, int moduleNumber, bool spa
 }
 
 void PresetMan::FindAndExtractZippedModules() const {
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::ZipExtraction);
+	// Gather the zipped modules up front so the total number of them is known for the overall progress report.
+	std::vector<std::filesystem::path> zippedModulePaths;
 	for (const std::filesystem::directory_entry& directoryEntry: std::filesystem::directory_iterator(System::GetWorkingDirectory() + System::GetModDirectory())) {
-		std::string zippedModulePath = std::filesystem::path(directoryEntry).generic_string();
-		if (zippedModulePath.ends_with(System::GetZippedModulePackageExtension())) {
-			LoadingScreen::LoadingSplashProgressReport("Extracting Data Module from: " + directoryEntry.path().filename().generic_string(), true);
-			LoadingScreen::LoadingSplashProgressReport(System::ExtractZippedDataModule(zippedModulePath), true);
+		if (directoryEntry.path().generic_string().ends_with(System::GetZippedModulePackageExtension())) {
+			zippedModulePaths.emplace_back(directoryEntry.path());
 		}
+	}
+
+	for (size_t i = 0; i < zippedModulePaths.size(); ++i) {
+		LoadingScreen::LoadingSplashOverallProgressReport("Extracting Mod ZIP " + std::to_string(i + 1) + " of " + std::to_string(zippedModulePaths.size()), i == 0);
+		LoadingScreen::LoadingSplashProgressReport("Extracting Data Module from: " + zippedModulePaths[i].filename().generic_string(), true);
+		LoadingScreen::LoadingSplashProgressReport(System::ExtractZippedDataModule(zippedModulePaths[i].generic_string()), true);
 	}
 }

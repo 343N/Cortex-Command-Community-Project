@@ -425,6 +425,18 @@ namespace RTE {
 		/// Clears Script Timings.
 		void ClearScriptTimings();
 
+#pragma region Script File Caching
+		/// Enables or disables caching of script file contents, so script files that are run in multiple Lua states only have to be read from disk once. Disabling also clears the cache.
+		/// Caching should only be enabled while loading modules, so script files that are edited afterwards are read from disk again when reloaded.
+		/// @param enable Whether to enable script file caching or not.
+		void SetScriptFileCachingEnabled(bool enable);
+
+		/// Reads a script file's contents, from the script file cache if caching is enabled and the file was already read.
+		/// @param fullScriptPath The full path of the script file to read.
+		/// @return The contents of the script file, or nullptr if it couldn't be read.
+		std::shared_ptr<const std::vector<char>> ReadScriptFile(const std::string& fullScriptPath);
+#pragma endregion
+
 	private:
 		static constexpr int c_MaxOpenFiles = 10; //!< The maximum number of files that can be opened with FileOpen at runtime.
 		static const std::unordered_set<std::string> c_FileAccessModes; //!< Valid file access modes when opening files with FileOpen.
@@ -438,6 +450,10 @@ namespace RTE {
 		std::mutex m_ScriptCallbacksMutex; //!< Mutex to ensure multiple threads aren't modifying the script callback vector at the same time.
 
 		int m_LastAssignedLuaState = 0;
+
+		bool m_ScriptFileCachingEnabled = false; //!< Whether script file contents are cached, so files run in multiple Lua states are only read from disk once.
+		std::unordered_map<std::string, std::shared_ptr<const std::vector<char>>> m_ScriptFileCache; //!< Cached script file contents, keyed by full script path.
+		std::mutex m_ScriptFileCacheMutex; //!< Mutex to ensure multiple threads aren't accessing the script file cache at the same time.
 
 		BS::multi_future<void> m_GarbageCollectionTask;
 

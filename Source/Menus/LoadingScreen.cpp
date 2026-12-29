@@ -12,15 +12,22 @@
 #include "GUICollectionBox.h"
 #include "GUIListBox.h"
 #include "System.h"
+#include "LoadingProfiler.h"
+
+#include <array>
+#include <chrono>
+#include <ctime>
 
 using namespace RTE;
 
 void LoadingScreen::Clear() {
 	m_LoadingLogWriter = nullptr;
+	m_LoadingTimesLogWriter = nullptr;
 	m_LoadingSplashBitmap = nullptr;
 	m_ProgressListboxBitmap = nullptr;
 	m_ProgressListboxPosX = 0;
 	m_ProgressListboxPosY = 0;
+	m_ProgressReportDisabled = false;
 }
 
 void LoadingScreen::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, bool progressReportDisabled) {
@@ -28,22 +35,19 @@ void LoadingScreen::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, 
 	RTEAssert(loadingScreenManager.Create(guiScreen, guiInput, "Base.rte/GUIs/Skins/Menus", "LoadingScreenSkin.ini"), "Failed to create GUI Control Manager and load it from Base.rte/GUIs/Skins/Menus/LoadingScreenSkin.ini");
 	loadingScreenManager.Load("Base.rte/GUIs/LoadingGUI.ini");
 
+	m_ProgressReportDisabled = progressReportDisabled;
+
 	g_WindowMan.ClearRenderer();
 
-	int loadingSplashOffset = 0;
-	if (!progressReportDisabled) {
-		CreateProgressReportListbox(&loadingScreenManager);
-		loadingSplashOffset = m_ProgressListboxPosX / 4;
-	}
-	CreateLoadingSplash(loadingSplashOffset);
+	// The progress box is always shown. With the detailed progress report disabled it only displays the overall module extraction and loading progress.
+	CreateProgressReportListbox(&loadingScreenManager);
+	CreateLoadingSplash(m_ProgressListboxPosX / 4);
 	DrawLoadingSplash();
 
-	if (!progressReportDisabled) {
-		draw_sprite(g_FrameMan.GetBackBuffer32(), m_ProgressListboxBitmap, m_ProgressListboxPosX, m_ProgressListboxPosY);
+	draw_sprite(g_FrameMan.GetBackBuffer32(), m_ProgressListboxBitmap, m_ProgressListboxPosX, m_ProgressListboxPosY);
 
-		// Now recreate the loading splash without the offset. This one will be reused in Activity restarting.
-		CreateLoadingSplash();
-	}
+	// Now recreate the loading splash without the offset. This one will be reused in Activity restarting.
+	CreateLoadingSplash();
 
 	g_WindowMan.UploadFrame();
 
@@ -52,6 +56,17 @@ void LoadingScreen::Create(AllegroScreen* guiScreen, GUIInputWrapper* guiInput, 
 		if (!m_LoadingLogWriter->WriterOK()) {
 			RTEError::ShowMessageBox("Failed to instantiate the Loading Log writer!\nModule loading will proceed without being logged!");
 			m_LoadingLogWriter.reset();
+		}
+	}
+	if (!m_LoadingTimesLogWriter) {
+		// Timestamp the file name so previous logs aren't overwritten. The year-to-seconds order keeps the files sorted chronologically when sorted alphabetically.
+		const time_t currentTime = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+		std::array<char, 32> formattedTimestamp = {};
+		std::strftime(formattedTimestamp.data(), formattedTimestamp.size(), "%Y-%m-%d_%H-%M-%S", std::localtime(&currentTime));
+		m_LoadingTimesLogWriter = std::make_unique<Writer>("LogLoadingTimes_" + std::string(formattedTimestamp.data()) + ".txt");
+		if (!m_LoadingTimesLogWriter->WriterOK()) {
+			RTEError::ShowMessageBox("Failed to instantiate the Loading Times Log writer!\nModule loading times will not be logged!");
+			m_LoadingTimesLogWriter.reset();
 		}
 	}
 }
@@ -106,37 +121,69 @@ void LoadingScreen::Destroy() {
 }
 
 void LoadingScreen::LoadingSplashProgressReport(const std::string& reportString, bool newItem) {
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::ProgressReport);
 	if (System::IsLoggingToCLI()) {
 		System::PrintLoadingToCLI(reportString, newItem);
 	}
 
+	// Write out the last line to the log file before starting a new one.
+	if (newItem && g_LoadingScreen.m_LoadingLogWriter) {
+		g_LoadingScreen.m_LoadingLogWriter->NewLineString(reportString, false);
+	}
+
+	if (!g_LoadingScreen.m_ProgressReportDisabled) {
+		g_LoadingScreen.DrawProgressReportLine(reportString, newItem);
+	}
+}
+
+void LoadingScreen::LoadingSplashOverallProgressReport(const std::string& reportString, bool newItem) {
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::ProgressReport);
+	if (g_LoadingScreen.m_ProgressReportDisabled) {
+		g_LoadingScreen.DrawProgressReportLine(reportString, newItem);
+	}
+}
+
+void LoadingScreen::WriteToLoadingLogs(const std::string& logString) {
+	if (g_LoadingScreen.m_LoadingLogWriter) {
+		g_LoadingScreen.m_LoadingLogWriter->NewLineString(logString, false);
+	}
+	if (g_LoadingScreen.m_LoadingTimesLogWriter) {
+		g_LoadingScreen.m_LoadingTimesLogWriter->NewLineString(logString, false);
+		// Flush after every line so the log is complete up to the last loaded module even if loading crashes or hangs.
+		g_LoadingScreen.m_LoadingTimesLogWriter->Flush();
+	}
+}
+
+void LoadingScreen::EndLoadingTimesLog() {
+	if (g_LoadingScreen.m_LoadingTimesLogWriter) {
+		g_LoadingScreen.m_LoadingTimesLogWriter->EndWrite();
+		g_LoadingScreen.m_LoadingTimesLogWriter.reset();
+	}
+}
+
+void LoadingScreen::DrawProgressReportLine(const std::string& reportString, bool newItem) {
+	if (!m_ProgressListboxBitmap) {
+		return;
+	}
+	// Scroll the bitmap upwards to start a new line.
 	if (newItem) {
-		// Write out the last line to the log file before starting a new one and scroll the bitmap upwards.
-		if (g_LoadingScreen.m_LoadingLogWriter) {
-			g_LoadingScreen.m_LoadingLogWriter->NewLineString(reportString, false);
-		}
-		if (g_LoadingScreen.m_ProgressListboxBitmap) {
-			blit(g_LoadingScreen.m_ProgressListboxBitmap, g_LoadingScreen.m_ProgressListboxBitmap, 2, 12, 2, 2, g_LoadingScreen.m_ProgressListboxBitmap->w - 3, g_LoadingScreen.m_ProgressListboxBitmap->h - 12);
-		}
+		blit(m_ProgressListboxBitmap, m_ProgressListboxBitmap, 2, 12, 2, 2, m_ProgressListboxBitmap->w - 3, m_ProgressListboxBitmap->h - 12);
 	}
 
-	if (g_LoadingScreen.m_ProgressListboxBitmap) {
+	AllegroBitmap drawBitmap(m_ProgressListboxBitmap);
 
-		AllegroBitmap drawBitmap(g_LoadingScreen.m_ProgressListboxBitmap);
+	// Clear current line.
+	rectfill(m_ProgressListboxBitmap, 2, m_ProgressListboxBitmap->h - 12, m_ProgressListboxBitmap->w - 3, m_ProgressListboxBitmap->h - 3, 54);
+	// Print new line.
+	g_FrameMan.GetSmallFont()->DrawAligned(&drawBitmap, 5, m_ProgressListboxBitmap->h - 12, reportString, GUIFont::Left);
+	// Lines are drawing over the right edge of the box and we can't cap the width from DrawAligned here so redraw the right edge.
+	vline(m_ProgressListboxBitmap, m_ProgressListboxBitmap->w - 2, m_ProgressListboxBitmap->h - 12, m_ProgressListboxBitmap->h - 2, 33);
+	vline(m_ProgressListboxBitmap, m_ProgressListboxBitmap->w - 1, m_ProgressListboxBitmap->h - 12, m_ProgressListboxBitmap->h - 2, 33);
 
-		// Clear current line.
-		rectfill(g_LoadingScreen.m_ProgressListboxBitmap, 2, g_LoadingScreen.m_ProgressListboxBitmap->h - 12, g_LoadingScreen.m_ProgressListboxBitmap->w - 3, g_LoadingScreen.m_ProgressListboxBitmap->h - 3, 54);
-		// Print new line.
-		g_FrameMan.GetSmallFont()->DrawAligned(&drawBitmap, 5, g_LoadingScreen.m_ProgressListboxBitmap->h - 12, reportString, GUIFont::Left);
-		// Lines are drawing over the right edge of the box and we can't cap the width from DrawAligned here so redraw the right edge.
-		vline(g_LoadingScreen.m_ProgressListboxBitmap, g_LoadingScreen.m_ProgressListboxBitmap->w - 2, g_LoadingScreen.m_ProgressListboxBitmap->h - 12, g_LoadingScreen.m_ProgressListboxBitmap->h - 2, 33);
-		vline(g_LoadingScreen.m_ProgressListboxBitmap, g_LoadingScreen.m_ProgressListboxBitmap->w - 1, g_LoadingScreen.m_ProgressListboxBitmap->h - 12, g_LoadingScreen.m_ProgressListboxBitmap->h - 2, 33);
+	blit(m_ProgressListboxBitmap, g_FrameMan.GetBackBuffer32(), 0, 0, m_ProgressListboxPosX, m_ProgressListboxPosY, m_ProgressListboxBitmap->w, m_ProgressListboxBitmap->h);
 
-		blit(g_LoadingScreen.m_ProgressListboxBitmap, g_FrameMan.GetBackBuffer32(), 0, 0, g_LoadingScreen.m_ProgressListboxPosX, g_LoadingScreen.m_ProgressListboxPosY, g_LoadingScreen.m_ProgressListboxBitmap->w, g_LoadingScreen.m_ProgressListboxBitmap->h);
-
-		g_WindowMan.ClearRenderer(false);
-		g_WindowMan.UploadFrame();
-	}
+	g_WindowMan.ClearRenderer(false);
+	g_WindowMan.UploadFrame();
 }
 
 void LoadingScreen::DrawLoadingSplash() {

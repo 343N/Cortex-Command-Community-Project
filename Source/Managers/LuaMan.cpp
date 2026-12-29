@@ -4,6 +4,7 @@
 #include "LuaBindingRegisterDefinitions.h"
 #include "ThreadMan.h"
 #include "System.h"
+#include "LoadingProfiler.h"
 
 #include "tracy/Tracy.hpp"
 #include "tracy/TracyLua.hpp"
@@ -297,6 +298,40 @@ bool LuaStateWrapper::FileEOF(int fileIndex) { return g_LuaMan.FileEOF(fileIndex
 
 void LuaMan::Clear() {
 	m_OpenedFiles.fill(nullptr);
+}
+
+void LuaMan::SetScriptFileCachingEnabled(bool enable) {
+	std::lock_guard<std::mutex> lock(m_ScriptFileCacheMutex);
+	m_ScriptFileCachingEnabled = enable;
+	if (!enable) {
+		m_ScriptFileCache.clear();
+	}
+}
+
+std::shared_ptr<const std::vector<char>> LuaMan::ReadScriptFile(const std::string& fullScriptPath) {
+	{
+		std::lock_guard<std::mutex> lock(m_ScriptFileCacheMutex);
+		if (m_ScriptFileCachingEnabled) {
+			if (auto cachedScriptFile = m_ScriptFileCache.find(fullScriptPath); cachedScriptFile != m_ScriptFileCache.end()) {
+				return cachedScriptFile->second;
+			}
+		}
+	}
+
+	// Read outside of the lock so other threads aren't blocked on disk access. If two threads miss at the same time, both read the file and the first one to finish is cached.
+	auto scriptFileData = std::make_shared<std::vector<char>>();
+	{
+		LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::LuaFileReading);
+		if (!System::ReadWholeFile(fullScriptPath, *scriptFileData)) {
+			return nullptr;
+		}
+	}
+
+	std::lock_guard<std::mutex> lock(m_ScriptFileCacheMutex);
+	if (m_ScriptFileCachingEnabled) {
+		m_ScriptFileCache.try_emplace(fullScriptPath, scriptFileData);
+	}
+	return scriptFileData;
 }
 
 void LuaMan::Initialize() {
@@ -621,6 +656,7 @@ int LuaStateWrapper::RunScriptFunctionObject(const LuabindObjectWrapper* functio
 }
 
 int LuaStateWrapper::RunScriptFile(const std::string& filePath, bool consoleErrors, bool doInSandboxedEnvironment) {
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::LuaScriptSetup);
 	const std::string fullScriptPath = g_PresetMan.GetFullModulePath(filePath);
 	if (fullScriptPath.empty()) {
 		m_LastError = "Can't run a script file with an empty filepath!";
@@ -646,9 +682,21 @@ int LuaStateWrapper::RunScriptFile(const std::string& filePath, bool consoleErro
 
 	lua_pushcfunction(m_State, &AddFileAndLineToError);
 	SetLuaPath(fullScriptPath);
+	LoadingProfiler::RecordLuaScriptRun(fullScriptPath);
 
-	// Load the script file's contents onto the stack
-	if (luaL_loadfile(m_State, fullScriptPath.c_str())) {
+	// Read the script file into memory and compile it onto the stack. This is equivalent to luaL_loadfile (same chunk name, so error messages are unchanged), but the file is read through LuaMan's script file cache,
+	// since the same script is often run in multiple Lua states during module loading. It also lets the time spent on file reading and compiling be profiled separately.
+	std::shared_ptr<const std::vector<char>> scriptFileData = g_LuaMan.ReadScriptFile(fullScriptPath);
+	int loadStatus = 0;
+	if (!scriptFileData) {
+		lua_pushstring(m_State, ("cannot open " + fullScriptPath).c_str());
+		loadStatus = LUA_ERRFILE;
+	} else {
+		LoadingProfiler::ScopedTimer compilingTimer(LoadingProfiler::Section::LuaCompiling);
+		loadStatus = luaL_loadbuffer(m_State, scriptFileData->data(), scriptFileData->size(), ("@" + fullScriptPath).c_str());
+	}
+
+	if (loadStatus != 0) {
 		m_LastError = lua_tostring(m_State, -1);
 		lua_pop(m_State, 1);
 		if (consoleErrors) {
@@ -677,7 +725,12 @@ int LuaStateWrapper::RunScriptFile(const std::string& filePath, bool consoleErro
 		}
 
 		// execute script file with pcall. Pcall will call the file and line error handler if there's an error by pointing 2 up the stack to it.
-		if (lua_pcall(m_State, 0, LUA_MULTRET, -2)) {
+		int callStatus = 0;
+		{
+			LoadingProfiler::ScopedTimer executionTimer(LoadingProfiler::Section::LuaExecution);
+			callStatus = lua_pcall(m_State, 0, LUA_MULTRET, -2);
+		}
+		if (callStatus != 0) {
 			m_LastError = lua_tostring(m_State, -1);
 			lua_pop(m_State, 1);
 			if (consoleErrors) {
@@ -734,9 +787,33 @@ int LuaStateWrapper::RunScriptFileAndRetrieveFunctions(const std::string& filePa
 	// TODO - fix activity restarting needing to force reload
 	auto cachedScript = m_ScriptCache.find(filePath);
 	if (!forceReload && cachedScript != m_ScriptCache.end()) {
-		for (auto& pair: cachedScript->second.functionNamesAndObjects) {
-			luabind::object* functionObjectCopyForStoring = new luabind::object(*pair.second->GetLuabindObject());
-			outFunctionNamesAndObjects.try_emplace(pair.first, new LuabindObjectWrapper(functionObjectCopyForStoring, filePath));
+		std::lock_guard<std::recursive_mutex> lock(m_Mutex);
+		s_currentLuaState = this;
+
+		// Only return the functions that were asked for. The script may have been cached while retrieving the functions supported by a different class, which can support a different set of functions,
+		// so returning all cached functions could return functions the caller doesn't support, and functions the caller supports but weren't looked for back then would be missing.
+		// Any function that wasn't looked for back then is looked up from the script's function holding object, which is still in this state, so the script doesn't need to be run again.
+		std::unordered_map<std::string, LuabindObjectWrapper*>& cachedFunctions = cachedScript->second.functionNamesAndObjects;
+		luabind::object funcHoldingObject;
+		bool funcHoldingObjectRetrieved = false;
+		for (const std::string& functionName: functionNamesToLookFor) {
+			auto cachedFunction = cachedFunctions.find(functionName);
+			if (cachedFunction == cachedFunctions.end()) {
+				if (!funcHoldingObjectRetrieved) {
+					funcHoldingObject = luabind::globals(m_State)[filePath.c_str()];
+					funcHoldingObjectRetrieved = true;
+				}
+				if (luabind::type(funcHoldingObject) == LUA_TNIL) {
+					continue;
+				}
+				luabind::object functionObject = funcHoldingObject[functionName];
+				if (luabind::type(functionObject) != LUA_TFUNCTION) {
+					continue;
+				}
+				cachedFunction = cachedFunctions.try_emplace(functionName, new LuabindObjectWrapper(new luabind::object(functionObject), filePath)).first;
+			}
+			luabind::object* functionObjectCopyForStoring = new luabind::object(*cachedFunction->second->GetLuabindObject());
+			outFunctionNamesAndObjects.try_emplace(functionName, new LuabindObjectWrapper(functionObjectCopyForStoring, filePath));
 		}
 
 		return 0;

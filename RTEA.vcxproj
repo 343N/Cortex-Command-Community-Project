@@ -812,6 +812,8 @@
     <ClInclude Include="Source\System\DataModule.h" />
     <ClInclude Include="Source\System\RTEError.h" />
     <ClInclude Include="Source\System\RTETools.h" />
+    <ClInclude Include="Source\System\LoadingProfiler.h" />
+    <ClInclude Include="Source\System\PrefetchedFileCache.h" />
     <ClInclude Include="Source\System\Matrix.h" />
     <ClInclude Include="Source\System\PathFinder.h" />
     <ClInclude Include="Source\System\Reader.h" />

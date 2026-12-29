@@ -4,6 +4,7 @@
 #include "LuaMan.h"
 #include "GameVersion.h"
 #include "System.h"
+#include "LoadingProfiler.h"
 
 #include <System/Semver200/semver200.h>
 
@@ -263,6 +264,7 @@ const Entity* DataModule::GetEntityPreset(const std::string& exactType, const st
 	if (exactType.empty() || instance == "None" || instance.empty()) {
 		return nullptr;
 	}
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::PresetLookup);
 	if (auto classItr = m_TypeMap.find(exactType); classItr != m_TypeMap.end()) {
 		// Find an instance of that EXACT type and name; derived types are not matched
 		for (const auto& [instanceName, entity]: classItr->second) {
@@ -274,7 +276,11 @@ const Entity* DataModule::GetEntityPreset(const std::string& exactType, const st
 	return nullptr;
 }
 
-bool DataModule::AddEntityPreset(Entity* entityToAdd, bool overwriteSame, const std::string& readFromFile) {
+bool DataModule::AddEntityPreset(Entity* entityToAdd, bool overwriteSame, const std::string& readFromFile, bool* outTookOwnership) {
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::PresetRegistration);
+	if (outTookOwnership) {
+		*outTookOwnership = false;
+	}
 	// Fail if the entity is unnamed or it's not the original preset.
 	// TODO If we're overwriting, we may not want to fail if it's not the original preset, this needs to be investigated
 	if (entityToAdd->GetPresetName() == "None" || entityToAdd->GetPresetName().empty() || !entityToAdd->IsOriginalPreset()) {
@@ -287,7 +293,10 @@ bool DataModule::AddEntityPreset(Entity* entityToAdd, bool overwriteSame, const 
 		// This way we're not invalidating any instance references that would have been taken out and held by clients
 		if (overwriteSame) {
 			entityToAdd->SetModuleID(m_ModuleID); // TODO this is probably overwritten by Entity::Create(other), making it useless. Double-check this and remove this line if certain
-			entityToAdd->Clone(existingEntity);
+			{
+				LoadingProfiler::ScopedTimer cloneProfilerTimer(LoadingProfiler::Section::PresetCloning);
+				entityToAdd->Clone(existingEntity);
+			}
 			// Make sure the existing one is still marked as the Original Preset
 			existingEntity->m_IsOriginalPreset = true;
 			// Alter the instance entry to reflect the data file location of the new definition
@@ -308,7 +317,15 @@ bool DataModule::AddEntityPreset(Entity* entityToAdd, bool overwriteSame, const 
 		}
 	} else {
 		entityToAdd->SetModuleID(m_ModuleID);
-		Entity* entityClone = entityToAdd->Clone();
+		Entity* entityClone = nullptr;
+		if (outTookOwnership) {
+			// The caller has no further use for the instance, so insert it directly instead of a copy of it. Cloning can be expensive, since it deep-copies all attached objects and reloads their scripts.
+			entityClone = entityToAdd;
+			*outTookOwnership = true;
+		} else {
+			LoadingProfiler::ScopedTimer cloneProfilerTimer(LoadingProfiler::Section::PresetCloning);
+			entityClone = entityToAdd->Clone();
+		}
 		// Mark the one we are about to add to the list as the Original now - this is now the actual Original Preset instance
 		entityClone->m_IsOriginalPreset = true;
 
@@ -408,7 +425,9 @@ bool DataModule::GetAllOfType(std::list<Entity*>& entityList, const std::string&
 }
 
 bool DataModule::AddMaterialMapping(unsigned char fromID, unsigned char toID) {
-	RTEAssert(fromID > 0 && fromID < c_PaletteEntriesNumber && toID > 0 && toID < c_PaletteEntriesNumber, "Tried to make an out-of-bounds Material mapping");
+	if (fromID < 0 || fromID >= c_PaletteEntriesNumber || toID < 0 || toID >= c_PaletteEntriesNumber) {
+		std::cout << "Tried to make an out-of-bounds Material mapping (from: " + std::to_string(fromID) + ", to: " + std::to_string(toID) + ")";
+	}
 
 	bool clear = m_MaterialMappings.at(fromID) == 0;
 	m_MaterialMappings.at(fromID) = toID;

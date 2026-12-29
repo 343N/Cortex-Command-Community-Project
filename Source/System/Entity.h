@@ -283,11 +283,15 @@ namespace RTE {
 #pragma region Logging
 		/// Gets the file and line that are currently being read. Formatted to be used for logging warnings and errors.
 		/// @return A string containing the currently read file path and the line being read.
-		const std::string& GetFormattedReaderPosition() const { return m_FormattedReaderPosition; }
+		std::string GetFormattedReaderPosition() const { return FormatReaderPosition(m_ReaderPositionFilePath, m_ReaderPositionFileLine); }
 
-		/// Sets the file and line that are currently being read. Formatted to be used for logging warnings and errors.
-		/// @param newPosition A string containing the currently read file path and the line being read.
-		void SetFormattedReaderPosition(const std::string& newPosition) override { m_FormattedReaderPosition = newPosition; }
+		/// Sets the file and line that are currently being read, to be used for logging warnings and errors.
+		/// @param filePath The path of the file currently being read.
+		/// @param fileLine The line currently being read.
+		void SetReaderPosition(const std::string& filePath, int fileLine) override {
+			m_ReaderPositionFilePath = filePath;
+			m_ReaderPositionFileLine = fileLine;
+		}
 #pragma endregion
 
 #pragma region Virtual Override Methods
@@ -365,7 +369,8 @@ namespace RTE {
 
 		std::string m_PresetName; //!< The name of the Preset data this was cloned from, if any.
 		std::string m_PresetDescription; //!< The description of the preset in user friendly plain text that will show up in menus etc.
-		std::string m_FormattedReaderPosition; //!< A string containing the file path and the line we were read from. Formatted to be used for logging.
+		std::string m_ReaderPositionFilePath; //!< The path of the file we were read from. Used for logging.
+		int m_ReaderPositionFileLine = 0; //!< The line of the file we were read from. Used for logging.
 
 		bool m_IsOriginalPreset; //!< Whether this is to be added to the PresetMan as an original preset instance.
 		int m_DefinedInModule; //!< The DataModule ID that this was successfully added to at some point. -1 if not added to anything yet.

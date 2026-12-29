@@ -1,6 +1,7 @@
 #include "System.h"
 
 #include "RTETools.h"
+#include "LoadingProfiler.h"
 #include "unzip.h"
 
 #include "RTEError.h"
@@ -36,8 +37,9 @@ bool System::s_LogToCLI = false;
 bool System::s_ExternalModuleValidation = false;
 std::string System::s_ThisExePathAndName = "";
 std::string System::s_WorkingDirectory = ".";
-std::vector<size_t> System::s_WorkingTree;
+std::unordered_set<size_t> System::s_WorkingTree;
 std::filesystem::file_time_type System::s_ProgramStartTime = std::filesystem::file_time_type::clock::now();
+std::chrono::steady_clock::duration System::s_WorkingTreeScanTime = std::chrono::steady_clock::duration::zero();
 bool System::s_CaseSensitive = true;
 const std::string System::s_DataDirectory = "Data/";
 const std::string System::s_ScreenshotDirectory = "ScreenShots/";
@@ -127,30 +129,53 @@ void System::Initialize(const char* thisExePathAndName) {
 }
 
 bool System::MakeDirectory(const std::string& pathToMake) {
-	bool createResult = std::filesystem::create_directory(pathToMake);
+	// Strip any trailing separator, otherwise create_directories can report failure (MSVC) even though the directories were created.
+	std::filesystem::path directoryPath(pathToMake);
+	if (!directoryPath.has_filename()) {
+		directoryPath = directoryPath.parent_path();
+	}
+	bool createResult = std::filesystem::create_directories(directoryPath);
 	if (createResult) {
-		std::filesystem::permissions(pathToMake, std::filesystem::perms::owner_all | std::filesystem::perms::group_read | std::filesystem::perms::group_exec | std::filesystem::perms::others_read | std::filesystem::perms::others_exec, std::filesystem::perm_options::add);
+		std::filesystem::permissions(directoryPath, std::filesystem::perms::owner_all | std::filesystem::perms::group_read | std::filesystem::perms::group_exec | std::filesystem::perms::others_read | std::filesystem::perms::others_exec, std::filesystem::perm_options::add);
 	}
 	return createResult;
 }
 
 bool System::PathExistsCaseSensitive(const std::string& pathToCheck) {
 	// Use Hash for compiler independent hashing.
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::PathChecks);
+
 	if (s_CaseSensitive) {
 		if (s_WorkingTree.empty()) {
+			const std::chrono::steady_clock::time_point scanStartTime = std::chrono::steady_clock::now();
 			for (const std::filesystem::directory_entry& directoryEntry: std::filesystem::recursive_directory_iterator(s_WorkingDirectory, std::filesystem::directory_options::follow_directory_symlink)) {
-				s_WorkingTree.emplace_back(Hash(directoryEntry.path().generic_string().substr(s_WorkingDirectory.length())));
+				s_WorkingTree.emplace(Hash(directoryEntry.path().generic_string().substr(s_WorkingDirectory.length())));
 			}
+			s_WorkingTreeScanTime = std::chrono::steady_clock::now() - scanStartTime;
 		}
-		if (std::find(s_WorkingTree.begin(), s_WorkingTree.end(), Hash(pathToCheck)) != s_WorkingTree.end()) {
+		if (s_WorkingTree.contains(Hash(pathToCheck))) {
 			return true;
 		} else if (std::filesystem::exists(pathToCheck) && std::filesystem::last_write_time(pathToCheck) > s_ProgramStartTime) {
-			s_WorkingTree.emplace_back(Hash(pathToCheck));
+			s_WorkingTree.emplace(Hash(pathToCheck));
 			return true;
 		}
 		return false;
 	}
 	return std::filesystem::exists(pathToCheck);
+}
+
+bool System::ReadWholeFile(const std::string& filePath, std::vector<char>& outFileData) {
+	std::ifstream fileStream(filePath, std::ios::binary | std::ios::ate);
+	if (!fileStream) {
+		return false;
+	}
+	const std::streamsize fileSize = fileStream.tellg();
+	if (fileSize < 0) {
+		return false;
+	}
+	outFileData.resize(static_cast<size_t>(fileSize));
+	fileStream.seekg(0);
+	return fileSize == 0 || fileStream.read(outFileData.data(), fileSize).good();
 }
 
 void System::EnableLoggingToCLI() {
@@ -285,11 +310,11 @@ std::string System::ExtractZippedDataModule(const std::string& zippedModulePath)
 		std::string outputFileDirectory = outputFileName.substr(0, outputFileName.find_last_of("/\\") + 1);
 		if (!std::filesystem::exists(outputFileDirectory)) {
 			if (!MakeDirectory(s_WorkingDirectory + outputFileDirectory)) {
-				extractionProgressReport << "\tFailed to create directory: " + outputFileName + " - Extraction aborted!\n";
+				extractionProgressReport << "\tFailed to create directory: " + outputFileDirectory + " - Extraction aborted!\n";
 				abortExtract = true;
 				continue;
 			} else {
-				extractionProgressReport << "\tCreated directory: " + outputFileName + "\n";
+				extractionProgressReport << "\tCreated directory: " + outputFileDirectory + "\n";
 			}
 		}
 		// If the output file is a directly, go the next entry listed in the zip file.

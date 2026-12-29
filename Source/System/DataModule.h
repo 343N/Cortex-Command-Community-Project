@@ -158,10 +158,13 @@ namespace RTE {
 		/// @param readFromFile
 		/// The file the instance was read from, or where it should be written.
 		/// If "Same" is passed as the file path read from, an overwritten instance will keep the old one's file location entry.
+		/// @param outTookOwnership
+		/// If not null, the passed-in instance itself may be inserted instead of a copy of it, when it's added as a new preset rather than overwriting an existing one. This avoids copying it when the caller has no further use for it.
+		/// Will be set to whether ownership of the passed-in instance was taken. If it was, the caller must not delete it.
 		/// @return
 		/// Whether or not a copy of the passed-in instance was successfully inserted into the module.
 		/// False will be returned if there already was an instance of that class and instance name inserted previously, unless overwritten.
-		bool AddEntityPreset(Entity* entityToAdd, bool overwriteSame = false, const std::string& readFromFile = "Same");
+		bool AddEntityPreset(Entity* entityToAdd, bool overwriteSame = false, const std::string& readFromFile = "Same", bool* outTookOwnership = nullptr);
 
 		/// Gets the list of all registered Entity groups of this.
 		/// @return The list of all groups. Ownership is not transferred.

@@ -123,11 +123,19 @@ namespace RTE {
 #pragma endregion
 
 #pragma region Logging
-		/// Sets the file and line that are currently being read. Formatted to be used for logging warnings and errors.
-		/// Because we're often used as a parent for basic types (i.e, Vector, Matrix, Color), where we don't want to spend any time doing string construction we don't actually store this data here.
+		/// Sets the file and line that are currently being read, to be used for logging warnings and errors.
+		/// Because we're often used as a parent for basic types (i.e, Vector, Matrix, Color), where we don't want to spend any time storing this, we don't actually store this data here.
 		/// This just acts as an abstract base for child classes to implement.
-		/// @param newPosition A string containing the currently read file path and the line being read.
-		virtual void SetFormattedReaderPosition(const std::string& newPosition) {}
+		/// This is called for every property that's read, so implementations should only store the file and line, and format them into a string with FormatReaderPosition only when it's actually needed.
+		/// @param filePath The path of the file currently being read.
+		/// @param fileLine The line currently being read.
+		virtual void SetReaderPosition(const std::string& filePath, int fileLine) {}
+
+		/// Formats a file and line that were being read into a string to be used for logging warnings and errors.
+		/// @param filePath The path of the file that was being read.
+		/// @param fileLine The line that was being read.
+		/// @return A string containing the file path and line, or an empty string if there's no file path.
+		static std::string FormatReaderPosition(const std::string& filePath, int fileLine) { return filePath.empty() ? "" : "in file " + filePath + " on line " + std::to_string(fileLine); }
 #pragma endregion
 
 #pragma region Operator Overloads

@@ -423,6 +423,12 @@
     <ClInclude Include="Source\System\RTETools.h">
       <Filter>System</Filter>
     </ClInclude>
+    <ClInclude Include="Source\System\LoadingProfiler.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\System\PrefetchedFileCache.h">
+      <Filter>System</Filter>
+    </ClInclude>
     <ClInclude Include="Source\System\RTEError.h">
       <Filter>System</Filter>
     </ClInclude>

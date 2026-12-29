@@ -112,7 +112,7 @@ namespace RTE {
 		/// @param outVirtualChannelCount The out-parameter that will hold the virtual channel count.
 		/// @param outRealChannelCount The out-parameter that will hold the real channel count.
 		/// @return Whether or not the playing channel count was succesfully gotten.
-		bool GetPlayingChannelCount(int* outVirtualChannelCount, int* outRealChannelCount) const { return m_AudioSystem->getChannelsPlaying(outVirtualChannelCount, outRealChannelCount) == FMOD_OK; }
+		bool GetPlayingChannelCount(int* outVirtualChannelCount, int* outRealChannelCount) const { return m_AudioEnabled && m_AudioSystem->getChannelsPlaying(outVirtualChannelCount, outRealChannelCount) == FMOD_OK; }
 
 		/// Returns the total number of virtual audio channels available.
 		/// @return The number of virtual audio channels available.
@@ -122,7 +122,7 @@ namespace RTE {
 		/// @return The number of real audio channels available.
 		int GetTotalRealChannelCount() const {
 			int channelCount;
-			return m_AudioSystem->getSoftwareChannels(&channelCount) == FMOD_OK ? channelCount : 0;
+			return (m_AudioEnabled && m_AudioSystem->getSoftwareChannels(&channelCount) == FMOD_OK) ? channelCount : 0;
 		}
 
 		/// Gets whether all audio is muted or not.
@@ -383,6 +383,7 @@ namespace RTE {
 		FMOD::ChannelGroup* m_MusicChannelGroup; //!< The FMOD ChannelGroup for music.
 
 		bool m_AudioEnabled; //!< Bool to tell whether audio is enabled or not.
+		bool m_DisableAudio; //!< Whether audio is disabled through the settings, in which case the audio system isn't initialized and no sounds are loaded or played. Useful for diagnosing loading performance.
 		std::vector<std::unique_ptr<const Vector>> m_CurrentActivityHumanPlayerPositions; //!< The stored positions of each human player in the current activity. Only filled when there's an activity running.
 		std::unordered_map<int, float> m_SoundChannelMinimumAudibleDistances; //!<  An unordered map of sound channel indices to floats representing each Sound Channel's minimum audible distances. This is necessary to keep safe data in case the SoundContainer is destroyed while the sound is still playing, as happens often with TDExplosives.
 

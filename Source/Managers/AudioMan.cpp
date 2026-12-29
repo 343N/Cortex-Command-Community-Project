@@ -24,7 +24,14 @@ AudioMan::~AudioMan() {
 }
 
 void AudioMan::Clear() {
+	m_AudioSystem = nullptr;
+	m_MasterChannelGroup = nullptr;
+	m_SFXChannelGroup = nullptr;
+	m_UIChannelGroup = nullptr;
+	m_MusicChannelGroup = nullptr;
+
 	m_AudioEnabled = false;
+	m_DisableAudio = false;
 	m_CurrentActivityHumanPlayerPositions.clear();
 	m_SoundChannelMinimumAudibleDistances.clear();
 
@@ -58,6 +65,11 @@ void AudioMan::Clear() {
 }
 
 bool AudioMan::Initialize() {
+	if (m_DisableAudio) {
+		// Audio is disabled through the settings, so leave the audio system uninitialized. This is the same state as when FMOD fails to initialize, so all sound loading and playback is skipped.
+		return false;
+	}
+
 	FMOD_RESULT audioSystemSetupResult = FMOD::System_Create(&m_AudioSystem);
 
 	FMOD_ADVANCEDSETTINGS audioSystemAdvancedSettings;

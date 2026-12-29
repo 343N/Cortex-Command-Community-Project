@@ -5,6 +5,7 @@
 #include "MOSRotating.h"
 #include "LimbPath.h"
 #include "ConsoleMan.h"
+#include "LoadingProfiler.h"
 
 #include "tracy/Tracy.hpp"
 
@@ -1602,6 +1603,7 @@ void AtomGroup::Draw(BITMAP* targetBitmap, const Vector& targetPos, bool useLimb
 
 // TODO: dan pls.
 void AtomGroup::GenerateAtomGroup(MOSRotating* ownerMOSRotating) {
+	LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::AtomGroupGeneration);
 	BITMAP* refSprite = ownerMOSRotating->GetSpriteFrame();
 	const Vector spriteOffset = ownerMOSRotating->GetSpriteOffset();
 	const int spriteWidth = refSprite->w * static_cast<int>(m_OwnerMOSR->GetScale());

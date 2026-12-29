@@ -1,5 +1,7 @@
 #pragma once
 
+#include "LoadingProfiler.h"
+
 #include <functional>
 #include <string>
 #include <memory>
@@ -65,11 +67,15 @@ namespace RTE {
 
 		/// Gets the path of the current file this reader is reading from.
 		/// @return A string with the path, relative from the working directory.
-		std::string GetCurrentFilePath() const { return m_FilePath; }
+		const std::string& GetCurrentFilePath() const { return m_FilePath; }
 
 		/// Gets the line of the current file line this reader is reading from.
 		/// @return A string with the line number that will be read from next.
 		std::string GetCurrentFileLine() const { return std::to_string(m_CurrentLine); }
+
+		/// Gets the line of the current object in the current file stream as a number.
+		/// @return The line number that will be read from next.
+		int GetCurrentFileLineNumber() const { return m_CurrentLine; }
 
 		/// Shows whether objects read from this will be overwriting any existing ones with the same names.
 		/// @return Whether this overwrites or not.
@@ -139,16 +145,19 @@ namespace RTE {
 		/// @param var A reference to the variable that will be filled by the extracted data.
 		/// @return A Reader reference for further use in an expression.
 		Reader& operator>>(bool& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			DiscardEmptySpace();
 			*m_Stream >> var;
 			return *this;
 		}
 		Reader& operator>>(char& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			DiscardEmptySpace();
 			*m_Stream >> var;
 			return *this;
 		}
 		Reader& operator>>(unsigned char& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			DiscardEmptySpace();
 			int temp;
 			*m_Stream >> temp;
@@ -156,31 +165,37 @@ namespace RTE {
 			return *this;
 		}
 		Reader& operator>>(short& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			DiscardEmptySpace();
 			*m_Stream >> var;
 			return *this;
 		}
 		Reader& operator>>(unsigned short& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			DiscardEmptySpace();
 			*m_Stream >> var;
 			return *this;
 		}
 		Reader& operator>>(int& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			DiscardEmptySpace();
 			*m_Stream >> var;
 			return *this;
 		}
 		Reader& operator>>(unsigned int& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			DiscardEmptySpace();
 			*m_Stream >> var;
 			return *this;
 		}
 		Reader& operator>>(long& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			DiscardEmptySpace();
 			*m_Stream >> var;
 			return *this;
 		}
 		Reader& operator>>(unsigned long& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			DiscardEmptySpace();
 			*m_Stream >> var;
 			return *this;
@@ -188,6 +203,7 @@ namespace RTE {
 		// Yeah, this is dumb - read as double and cast.
 		// This is because, for whatever fucking reason, iostream can save out floats at a precision that it's then unable to read...
 		Reader& operator>>(float& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			DiscardEmptySpace();
 			double var2;
 			*m_Stream >> var2;
@@ -195,11 +211,13 @@ namespace RTE {
 			return *this;
 		}
 		Reader& operator>>(double& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			DiscardEmptySpace();
 			*m_Stream >> var;
 			return *this;
 		}
 		Reader& operator>>(std::string& var) {
+			LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::IniParsing);
 			var.assign(ReadLine());
 			return *this;
 		}
@@ -249,6 +267,49 @@ namespace RTE {
 
 	private:
 #pragma region Reading Operations
+		/// Character-level reading functions equivalent to std::istream's peek(), get() and ignore(1), including how they set the stream's state flags, but reading directly from the stream buffer.
+		/// The std::istream functions construct a sentry object for every single character, which adds up to a significant amount of time when parsing large amounts of data one character at a time.
+		/// Like the std::istream functions, these return EOF without reading anything if the stream isn't in a good state.
+
+		/// Gets the next character in the current stream without extracting it. Equivalent to std::istream::peek().
+		/// @return The next character, or EOF if there are no more characters or the stream isn't in a good state.
+		int PeekChar() {
+			if (!m_Stream->good()) {
+				m_Stream->setstate(std::ios::failbit);
+				return std::istream::traits_type::eof();
+			}
+			const int nextChar = m_Stream->rdbuf()->sgetc();
+			if (nextChar == std::istream::traits_type::eof()) {
+				m_Stream->setstate(std::ios::eofbit);
+			}
+			return nextChar;
+		}
+
+		/// Extracts the next character from the current stream. Equivalent to std::istream::get().
+		/// @return The extracted character, or EOF if there are no more characters or the stream isn't in a good state.
+		int GetChar() {
+			if (!m_Stream->good()) {
+				m_Stream->setstate(std::ios::failbit);
+				return std::istream::traits_type::eof();
+			}
+			const int extractedChar = m_Stream->rdbuf()->sbumpc();
+			if (extractedChar == std::istream::traits_type::eof()) {
+				m_Stream->setstate(std::ios::eofbit | std::ios::failbit);
+			}
+			return extractedChar;
+		}
+
+		/// Extracts and discards the next character from the current stream. Equivalent to std::istream::ignore(1).
+		void IgnoreChar() {
+			if (!m_Stream->good()) {
+				m_Stream->setstate(std::ios::failbit);
+				return;
+			}
+			if (m_Stream->rdbuf()->sbumpc() == std::istream::traits_type::eof()) {
+				m_Stream->setstate(std::ios::eofbit);
+			}
+		}
+
 		/// When ReadPropName encounters the property name "IncludeFile", it will automatically call this function to get started reading on that file.
 		/// This will create a new stream to the include file.
 		/// @return Whether the include file was found and opened ok or not.

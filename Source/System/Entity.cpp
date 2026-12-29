@@ -3,6 +3,7 @@
 #include "PresetMan.h"
 #include "ConsoleMan.h"
 #include "DataModule.h"
+#include "LoadingProfiler.h"
 
 namespace RTE {
 
@@ -55,6 +56,7 @@ namespace RTE {
 				std::string className = GetClassName();
 				const Entity* preset = g_PresetMan.GetEntityPreset(className, refName, reader.GetReadModuleID());
 				if (preset) {
+					LoadingProfiler::ScopedTimer profilerTimer(LoadingProfiler::Section::PresetCloning);
 					preset->Clone(this);
 				} else {
 					reader.ReportError("Couldn't find the preset \"" + refName + "\" of type \"" + className + "\" when trying to do CopyOf.");

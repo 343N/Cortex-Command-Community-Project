@@ -117,6 +117,7 @@ int SettingsMan::ReadProperty(const std::string_view& propName, Reader& reader) 
 	MatchProperty("Fullscreen", { reader >> g_WindowMan.m_Fullscreen; });
 	MatchProperty("UseMultiDisplays", { reader >> g_WindowMan.m_UseMultiDisplays; });
 	MatchProperty("TwoPlayerSplitscreenVertSplit", { reader >> g_FrameMan.m_TwoPlayerVSplit; });
+	MatchProperty("DisableAudio", { reader >> g_AudioMan.m_DisableAudio; });
 	MatchProperty("MasterVolume", { g_AudioMan.SetMasterVolume(std::stof(reader.ReadPropValue()) / 100.0F); });
 	MatchProperty("MuteMaster", { reader >> g_AudioMan.m_MuteMaster; });
 	MatchProperty("MusicVolume", { g_AudioMan.SetMusicVolume(std::stof(reader.ReadPropValue()) / 100.0F); });
@@ -245,6 +246,7 @@ int SettingsMan::Save(Writer& writer) const {
 	writer.NewDivider(false);
 	writer.NewLineString("// Audio Settings", false);
 	writer.NewLine(false);
+	writer.NewPropertyWithValue("DisableAudio", g_AudioMan.m_DisableAudio);
 	writer.NewPropertyWithValue("MasterVolume", g_AudioMan.m_MasterVolume * 100);
 	writer.NewPropertyWithValue("MuteMaster", g_AudioMan.m_MuteMaster);
 	writer.NewPropertyWithValue("MusicVolume", g_AudioMan.m_MusicVolume * 100);

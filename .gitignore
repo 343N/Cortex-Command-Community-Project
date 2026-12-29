@@ -86,7 +86,8 @@ CortexCommand_debug
 
 .vs/
 Screenshots/
-Mods/
+Mods/*
+Mods-Disabled/*
 Userdata/
 
 allegro.log
@@ -94,7 +95,7 @@ AbortScreen.*
 AbortLog.txt
 MemCleanupInfo.txt
 LogPublish.txt
-LogLoading.txt
+LogLoading*.txt
 LogLoadingWarning.txt
 LogConsole.txt
 Console.dump.log

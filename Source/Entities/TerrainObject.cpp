@@ -1,8 +1,41 @@
 #include "TerrainObject.h"
 #include "SLTerrain.h"
 #include "SceneMan.h"
+#include "PresetMan.h"
+#include "DataModule.h"
+
+#include <algorithm>
+#include <unordered_set>
 
 using namespace RTE;
+
+namespace {
+	/// Translates the material indices in a terrain object's material bitmap through the material mappings of the data module the bitmap belongs to.
+	/// Materials that didn't get the material palette slot they requested (because it was taken, or because they share a slot with an identical material) are only reachable through these mappings, so without this they'd be drawn into the terrain as the wrong material, or as air.
+	/// Bitmaps are cached and shared between terrain objects using the same file, so each bitmap is only translated once.
+	/// @param materialBitmap The material bitmap to translate.
+	/// @param dataModuleID The ID of the data module the bitmap belongs to.
+	void ApplyMaterialMappings(BITMAP* materialBitmap, int dataModuleID) {
+		static std::unordered_set<const BITMAP*> translatedBitmaps;
+
+		if (!materialBitmap || bitmap_color_depth(materialBitmap) != 8 || translatedBitmaps.contains(materialBitmap) || dataModuleID < 0 || dataModuleID >= g_PresetMan.GetTotalModuleCount()) {
+			return;
+		}
+		const std::array<unsigned char, c_PaletteEntriesNumber>& materialMappings = g_PresetMan.GetDataModule(dataModuleID)->GetAllMaterialMappings();
+		if (std::all_of(materialMappings.begin(), materialMappings.end(), [](unsigned char materialMapping) { return materialMapping == 0; })) {
+			return;
+		}
+		translatedBitmaps.insert(materialBitmap);
+
+		for (int y = 0; y < materialBitmap->h; ++y) {
+			for (int x = 0; x < materialBitmap->w; ++x) {
+				if (const int materialMapping = materialMappings[_getpixel(materialBitmap, x, y)]; materialMapping != 0) {
+					_putpixel(materialBitmap, x, y, materialMapping);
+				}
+			}
+		}
+	}
+} // namespace
 
 ConcreteClassInfo(TerrainObject, SceneObject, 0);
 
@@ -75,6 +108,7 @@ int TerrainObject::ReadProperty(const std::string_view& propName, Reader& reader
 	MatchProperty("MaterialFile", {
 		reader >> m_MaterialFile;
 		m_MaterialBitmap = m_MaterialFile.GetAsBitmap();
+		ApplyMaterialMappings(m_MaterialBitmap, m_MaterialFile.GetDataModuleID());
 	});
 	MatchProperty("BitmapOffset", {
 		reader >> m_BitmapOffset;

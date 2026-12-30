@@ -70,7 +70,7 @@ SoundData SoundSet::ReadAndGetSoundData(Reader& reader) {
 		/// As Serializable::Create(&reader) isn't being used here, we need to set our formatted reader position manually.
 		soundFile.SetReaderPosition(reader.GetCurrentFilePath(), reader.GetCurrentFileLineNumber());
 
-		FMOD::Sound* soundObject = soundFile.GetAsSound();
+		SoundHandle* soundObject = soundFile.GetAsSound();
 		if (g_AudioMan.IsAudioEnabled() && !soundObject) {
 			reader.ReportError(std::string("Failed to load the sound from the file"));
 		}
@@ -166,8 +166,8 @@ void SoundSet::SaveSoundSelectionCycleMode(Writer& writer, SoundSelectionCycleMo
 
 void SoundSet::AddSound(const std::string& soundFilePath, const Vector& offset, float minimumAudibleDistance, float attenuationStartDistance, bool abortGameForInvalidSound) {
 	ContentFile soundFile(soundFilePath.c_str());
-	FMOD::Sound* soundObject = soundFile.GetAsSound(abortGameForInvalidSound, false);
-	if (!soundObject) {
+	SoundHandle* soundObject = soundFile.GetAsSound(abortGameForInvalidSound, false);
+	if (!soundObject || !soundObject->Get()) {
 		return;
 	}
 

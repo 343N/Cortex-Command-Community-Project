@@ -161,5 +161,9 @@ namespace RTE {
 
 		/// Calculates the knob position and size.
 		void CalculateKnob();
+
+		/// Calculates the value from the knob position, which must already be clamped to the track.
+		/// @param size The length of the slider along its orientation.
+		void CalculateValue(int size);
 	};
 } // namespace RTE

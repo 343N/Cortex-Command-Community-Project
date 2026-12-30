@@ -319,7 +319,15 @@ namespace RTE {
 		void AddObjectsToItemList(std::vector<std::list<Entity*>>& moduleList, const std::string& type = "", const std::vector<std::string>& groups = {}, bool excludeGroups = false);
 
 		/// Adds all loadout presets' representations to the item GUI list.
+		/// With a faction picked, they're listed in order. With all factions, user made and base module loadouts are listed at the top, and the ones from other modules are grouped under their module, sorted alphabetically.
 		void AddPresetsToItemList();
+
+		/// Removes the most recently added user made loadout. If there are none, removes the last loadout instead.
+		void RemoveLastLoadout();
+
+		/// Adds a single loadout preset's representation to the item GUI list.
+		/// @param loadoutIndex The index of the loadout in the loadout list.
+		void AddPresetToItemList(int loadoutIndex);
 
 		/// Updates the text of the total cost label to reflect the total cost of
 		/// all the items in teh order box.

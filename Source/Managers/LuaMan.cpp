@@ -9,7 +9,88 @@
 #include "tracy/Tracy.hpp"
 #include "tracy/TracyLua.hpp"
 
+#include <format>
+
+#ifdef _WIN32
+#include <excpt.h>
+#endif
+
 using namespace RTE;
+
+namespace {
+#ifdef _WIN32
+	// Windows structured exception codes that are caught when they happen in an engine function called by a Lua script, instead of crashing the game.
+	constexpr unsigned long c_ExceptionAccessViolation = 0xC0000005;
+	constexpr unsigned long c_ExceptionArrayBoundsExceeded = 0xC000008C;
+	constexpr unsigned long c_ExceptionIntegerDivideByZero = 0xC0000094;
+
+	/// Exception filter that catches the structured exceptions listed above, and lets all others (e.g. stack overflows) through to the regular crash handling.
+	/// @param exceptionCode The code of the structured exception.
+	/// @param outExceptionCode Set to the exception code if the exception is caught.
+	/// @return Whether to catch the exception.
+	int FilterScriptStructuredException(unsigned long exceptionCode, unsigned long* outExceptionCode) {
+		if (exceptionCode == c_ExceptionAccessViolation || exceptionCode == c_ExceptionArrayBoundsExceeded || exceptionCode == c_ExceptionIntegerDivideByZero) {
+			*outExceptionCode = exceptionCode;
+			return EXCEPTION_EXECUTE_HANDLER;
+		}
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+
+	/// Calls lua_pcall, catching structured exceptions such as access violations that happen in engine functions called by the script.
+	/// LuaJIT's own exception handler restores the Lua state while the stack is unwound to here, so the Lua state stays usable.
+	/// This can't contain any C++ objects with destructors, since it uses __try/__except.
+	/// @param luaState The Lua state to call the function in.
+	/// @param argumentCount The number of arguments of the function.
+	/// @param resultCount The number of results to keep.
+	/// @param errorHandlerIndex The stack index of the error handler function.
+	/// @param outExceptionCode Set to the code of the structured exception if one was caught, otherwise left untouched.
+	/// @return The result of lua_pcall, or LUA_ERRRUN if a structured exception was caught.
+	int ProtectedCallCatchingStructuredExceptions(lua_State* luaState, int argumentCount, int resultCount, int errorHandlerIndex, unsigned long* outExceptionCode) {
+		__try {
+			return lua_pcall(luaState, argumentCount, resultCount, errorHandlerIndex);
+		} __except (FilterScriptStructuredException(GetExceptionCode(), outExceptionCode)) {
+			return LUA_ERRRUN;
+		}
+	}
+
+	/// Gets a description of a structured exception caught while running a Lua script.
+	/// @param exceptionCode The code of the structured exception.
+	/// @return The description.
+	std::string DescribeScriptStructuredException(unsigned long exceptionCode) {
+		switch (exceptionCode) {
+			case c_ExceptionAccessViolation: return "Access violation (invalid memory access)";
+			case c_ExceptionArrayBoundsExceeded: return "Array bounds exceeded";
+			case c_ExceptionIntegerDivideByZero: return "Integer division by zero";
+			default: return std::format("Structured exception 0x{:08X}", exceptionCode);
+		}
+	}
+#endif
+
+	/// Calls a function with lua_pcall, but also turns crashes in engine functions called by the script (e.g. access violations from a script using an object that no longer exists) into regular Lua errors, so they're printed to the console instead of crashing the game.
+	/// Crashes are only caught on Windows. The function and its arguments must be on top of the stack, like for lua_pcall.
+	/// @param luaState The Lua state to call the function in.
+	/// @param argumentCount The number of arguments of the function.
+	/// @param resultCount The number of results to keep.
+	/// @param errorHandlerIndex The stack index of the error handler function.
+	/// @param scriptPath The path of the script being run, for the error message.
+	/// @return The result of lua_pcall. On an error, the error message is left on the stack like lua_pcall does.
+	int CallScriptFunction(lua_State* luaState, int argumentCount, int resultCount, int errorHandlerIndex, const std::string& scriptPath) {
+#ifdef _WIN32
+		const int stackTopBelowFunction = lua_gettop(luaState) - argumentCount - 1;
+		unsigned long exceptionCode = 0;
+		const int status = ProtectedCallCatchingStructuredExceptions(luaState, argumentCount, resultCount, errorHandlerIndex, &exceptionCode);
+		if (exceptionCode != 0) {
+			// Leave the stack the same way lua_pcall does on an error, with the error message in place of the function and its arguments.
+			lua_settop(luaState, stackTopBelowFunction);
+			const std::string errorMessage = DescribeScriptStructuredException(exceptionCode) + " in an engine function called by script \"" + scriptPath + "\". This is usually caused by the script using an object that no longer exists. The game was kept running, but may be unstable.";
+			lua_pushstring(luaState, errorMessage.c_str());
+		}
+		return status;
+#else
+		return lua_pcall(luaState, argumentCount, resultCount, errorHandlerIndex);
+#endif
+	}
+} // namespace
 
 const std::unordered_set<std::string> LuaMan::c_FileAccessModes = {"r", "r+", "w", "w+", "a", "a+", "rt", "wt"};
 
@@ -566,7 +647,7 @@ int LuaStateWrapper::RunScriptString(const std::string& scriptString, bool conso
 
 	lua_pushcfunction(m_State, &AddFileAndLineToError);
 	// Load the script string onto the stack and then execute it with pcall. Pcall will call the file and line error handler if there's an error by pointing 2 up the stack to it.
-	if (luaL_loadstring(m_State, scriptString.c_str()) || lua_pcall(m_State, 0, LUA_MULTRET, -2)) {
+	if (luaL_loadstring(m_State, scriptString.c_str()) || CallScriptFunction(m_State, 0, LUA_MULTRET, -2, "script string")) {
 		// Retrieve the error message then pop it off the stack to clean it up
 		m_LastError = lua_tostring(m_State, -1);
 		lua_pop(m_State, 1);
@@ -633,7 +714,7 @@ int LuaStateWrapper::RunScriptFunctionObject(const LuabindObjectWrapper* functio
 		ZoneScoped;
 		ZoneName(path.c_str(), path.length());
 
-		if (lua_pcall(m_State, argumentCount, LUA_MULTRET, -argumentCount - 2) > 0) {
+		if (CallScriptFunction(m_State, argumentCount, LUA_MULTRET, -argumentCount - 2, path) > 0) {
 			m_LastError = lua_tostring(m_State, -1);
 			lua_pop(m_State, 1);
 			g_ConsoleMan.PrintString("ERROR: " + m_LastError);
@@ -728,7 +809,7 @@ int LuaStateWrapper::RunScriptFile(const std::string& filePath, bool consoleErro
 		int callStatus = 0;
 		{
 			LoadingProfiler::ScopedTimer executionTimer(LoadingProfiler::Section::LuaExecution);
-			callStatus = lua_pcall(m_State, 0, LUA_MULTRET, -2);
+			callStatus = CallScriptFunction(m_State, 0, LUA_MULTRET, -2, fullScriptPath);
 		}
 		if (callStatus != 0) {
 			m_LastError = lua_tostring(m_State, -1);

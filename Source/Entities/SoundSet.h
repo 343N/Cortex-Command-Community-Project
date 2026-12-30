@@ -9,10 +9,18 @@ namespace RTE {
 	/// Self-contained struct defining an individual sound in a SoundSet.
 	struct SoundData {
 		ContentFile SoundFile;
-		FMOD::Sound* SoundObject;
+		SoundHandle* SoundObject = nullptr; //!< The sound, which may still be loading in the background. Use GetSound or GetSoundIfLoaded to get the FMOD sound.
 		Vector Offset = Vector();
 		float MinimumAudibleDistance = 0.0F;
 		float AttenuationStartDistance = -1.0F;
+
+		/// Gets the FMOD sound, loading it right away if it hasn't finished loading in the background yet.
+		/// @return The FMOD sound, or nullptr if there is none or it failed to load.
+		FMOD::Sound* GetSound() const { return SoundObject ? SoundObject->Get() : nullptr; }
+
+		/// Gets the FMOD sound only if it has already finished loading.
+		/// @return The FMOD sound, or nullptr if there is none, it hasn't finished loading or it failed to load.
+		FMOD::Sound* GetSoundIfLoaded() const { return SoundObject ? SoundObject->GetIfLoaded() : nullptr; }
 	};
 
 	/// A set of sounds, and their selection data.

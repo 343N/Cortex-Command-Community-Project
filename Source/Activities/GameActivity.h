@@ -544,6 +544,8 @@ namespace RTE {
 		Vector m_DeathViewTarget[Players::MaxPlayerCount];
 		// Times the delay between regular actor swtich, and going into manual siwtch mode
 		Timer m_ActorSelectTimer[Players::MaxPlayerCount];
+		// Whether manual actor select mode was locked on by pressing the other actor switch button while holding one, so it stays on after both are released. The cursor doesn't flash while it's locked on.
+		bool m_ActorSelectLocked[Players::MaxPlayerCount];
 		// The cursor for selecting new Actors
 		Vector m_ActorCursor[Players::MaxPlayerCount];
 		// Highlighted actor while cursor switching; will be switched to if switch button is released now

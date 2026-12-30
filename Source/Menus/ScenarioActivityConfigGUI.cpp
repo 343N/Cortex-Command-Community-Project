@@ -19,7 +19,26 @@
 #include "GUILabel.h"
 #include "GUISlider.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <string>
+#include <utility>
+#include <vector>
+
 using namespace RTE;
+
+namespace {
+	constexpr int c_AISkillSliderSteps = 50; //!< About how many steps keyboard and controller input take to move an AI skill slider from its minimum to its maximum.
+
+	/// Gets the text for an AI skill label: the skill description followed by the skill as a number from 0 to 1, e.g. "Average 0.50".
+	/// @param skill The AI skill value, from Activity::AISkillSetting::MinSkill to Activity::AISkillSetting::UnfairSkill.
+	/// @return The AI skill label text.
+	std::string GetAISkillLabelText(int skill) {
+		const std::string hundredths = std::to_string(skill % 100);
+		return Activity::GetAISkillString(skill) + " " + std::to_string(skill / 100) + "." + (hundredths.size() < 2 ? "0" : "") + hundredths;
+	}
+} // namespace
 
 ScenarioActivityConfigGUI::ScenarioActivityConfigGUI(GUIControlManager* parentControlManager) :
     m_GUIControlManager(parentControlManager) {
@@ -54,8 +73,9 @@ ScenarioActivityConfigGUI::ScenarioActivityConfigGUI(GUIControlManager* parentCo
 
 		m_TeamAISkillSliders[team] = dynamic_cast<GUISlider*>(m_GUIControlManager->GetControl("SliderTeam" + teamNumber + "AISkill"));
 		m_TeamAISkillSliders[team]->SetValue(Activity::AISkillSetting::DefaultSkill);
+		m_TeamAISkillSliders[team]->SetValueResolution(std::max((m_TeamAISkillSliders[team]->GetMaximum() - m_TeamAISkillSliders[team]->GetMinimum()) / (c_AISkillSliderSteps - 1), 1));
 		m_TeamAISkillLabels[team] = dynamic_cast<GUILabel*>(m_GUIControlManager->GetControl("LabelTeam" + teamNumber + "AISkill"));
-		m_TeamAISkillLabels[team]->SetText(Activity::GetAISkillString(m_TeamAISkillSliders[team]->GetValue()));
+		m_TeamAISkillLabels[team]->SetText(GetAISkillLabelText(m_TeamAISkillSliders[team]->GetValue()));
 	}
 	for (int player = Players::PlayerOne; player < PlayerColumns::PlayerColumnCount; ++player) {
 		for (int team = Activity::Teams::TeamOne; team < TeamRows::TeamRowCount; ++team) {
@@ -75,13 +95,21 @@ void ScenarioActivityConfigGUI::PopulateTechComboBoxes() {
 		m_TeamTechComboBoxes[team]->GetListPanel()->AddItem("-Random-", "", nullptr, nullptr, -1);
 		m_TeamTechComboBoxes[team]->SetSelectedIndex(0);
 	}
+	// List the factions sorted alphabetically by name rather than in load order. Each item keeps its module ID as extra data, which is what the selection is read from.
+	std::vector<std::pair<std::string, int>> factionModules;
 	for (int moduleID = 0; moduleID < g_PresetMan.GetTotalModuleCount(); ++moduleID) {
 		if (const DataModule* dataModule = g_PresetMan.GetDataModule(moduleID)) {
 			if (dataModule->IsFaction()) {
-				for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
-					m_TeamTechComboBoxes[team]->GetListPanel()->AddItem(dataModule->GetFriendlyName(), "", nullptr, nullptr, moduleID);
-				}
+				factionModules.emplace_back(dataModule->GetFriendlyName(), moduleID);
 			}
+		}
+	}
+	std::stable_sort(factionModules.begin(), factionModules.end(), [](const std::pair<std::string, int>& lhs, const std::pair<std::string, int>& rhs) {
+		return std::lexicographical_compare(lhs.first.begin(), lhs.first.end(), rhs.first.begin(), rhs.first.end(), [](char lhsChar, char rhsChar) { return std::tolower(static_cast<unsigned char>(lhsChar)) < std::tolower(static_cast<unsigned char>(rhsChar)); });
+	});
+	for (const auto& [factionName, moduleID]: factionModules) {
+		for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
+			m_TeamTechComboBoxes[team]->GetListPanel()->AddItem(factionName, "", nullptr, nullptr, moduleID);
 		}
 	}
 	for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; ++team) {
@@ -427,7 +455,7 @@ bool ScenarioActivityConfigGUI::HandleInputEvents() {
 			} else if (guiEvent.GetMsg() == GUISlider::Changed) {
 				for (int team = Activity::Teams::TeamOne; team < Activity::Teams::MaxTeamCount; team++) {
 					if (guiEvent.GetControl() == m_TeamAISkillSliders.at(team)) {
-						m_TeamAISkillLabels.at(team)->SetText(Activity::GetAISkillString(m_TeamAISkillSliders.at(team)->GetValue()));
+						m_TeamAISkillLabels.at(team)->SetText(GetAISkillLabelText(m_TeamAISkillSliders.at(team)->GetValue()));
 					}
 				}
 			}

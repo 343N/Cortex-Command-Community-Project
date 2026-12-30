@@ -14,8 +14,12 @@
 #include "fmod/fmod_errors.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 using namespace RTE;
@@ -23,7 +27,7 @@ using namespace RTE;
 const std::string ContentFile::c_ClassName = "ContentFile";
 
 std::array<std::unordered_map<std::string, BITMAP*>, ContentFile::BitDepths::BitDepthCount> ContentFile::s_LoadedBitmaps;
-std::unordered_map<std::string, FMOD::Sound*> ContentFile::s_LoadedSamples;
+std::unordered_map<std::string, SoundHandle> ContentFile::s_LoadedSamples;
 std::unordered_map<size_t, std::string> ContentFile::s_PathHashes;
 
 void ContentFile::Clear() {
@@ -59,6 +63,123 @@ void ContentFile::FreeAllLoaded() {
 			destroy_bitmap(bitmapPtr);
 		}
 	}
+}
+
+namespace {
+	/// Loads queued sounds into FMOD on a pool of background threads. FMOD's own asynchronous loading uses a single thread, which takes over a minute to get through the sounds of a large mod collection, while loading them on several threads at once scales well.
+	class BackgroundSoundLoader {
+
+	public:
+		/// Queues a sound to be loaded, starting the loading threads if they aren't running yet.
+		/// @param soundHandle The sound to load. Must stay valid until it has been loaded or Stop has been called.
+		void Enqueue(SoundHandle* soundHandle) {
+			std::scoped_lock<std::mutex> lock(m_Mutex);
+			if (m_Stopped) {
+				return;
+			}
+			if (m_Threads.empty()) {
+				for (unsigned int threadIndex = 0; threadIndex < GetThreadCount(); ++threadIndex) {
+					m_Threads.emplace_back(&BackgroundSoundLoader::LoadQueuedSounds, this);
+				}
+			}
+			m_Queue.emplace_back(soundHandle);
+			m_QueueNotEmpty.notify_one();
+		}
+
+		/// Stops the loading threads, waiting for any sounds they're loading right now. Sounds still in the queue are left to be loaded when they're first used.
+		void Stop() {
+			{
+				std::scoped_lock<std::mutex> lock(m_Mutex);
+				m_Stopped = true;
+				m_Queue.clear();
+			}
+			m_QueueNotEmpty.notify_all();
+			for (std::thread& thread: m_Threads) {
+				thread.join();
+			}
+			m_Threads.clear();
+		}
+
+		/// Gets how many sounds are waiting to be loaded.
+		/// @return The number of sounds in the queue.
+		size_t GetQueueSize() {
+			std::scoped_lock<std::mutex> lock(m_Mutex);
+			return m_Queue.size();
+		}
+
+		/// Gets the number of loading threads. Half the CPU's threads, leaving the rest for the game itself, and for reading files ahead of time while modules are loading.
+		/// @return The number of loading threads.
+		static unsigned int GetThreadCount() { return std::max(std::thread::hardware_concurrency() / 2, 1U); }
+
+	private:
+		std::mutex m_Mutex; //!< Mutex for the queue and the stopped flag.
+		std::condition_variable m_QueueNotEmpty; //!< Signalled when a sound is queued or the loader is stopped.
+		std::deque<SoundHandle*> m_Queue; //!< The sounds waiting to be loaded, in the order they were queued.
+		std::vector<std::thread> m_Threads; //!< The loading threads.
+		bool m_Stopped = false; //!< Whether the loader has been stopped, after which nothing more is loaded.
+
+		/// The loading threads' function. Loads sounds from the queue until the loader is stopped.
+		void LoadQueuedSounds() {
+			while (true) {
+				SoundHandle* soundHandle = nullptr;
+				{
+					std::unique_lock<std::mutex> lock(m_Mutex);
+					m_QueueNotEmpty.wait(lock, [this]() { return m_Stopped || !m_Queue.empty(); });
+					if (m_Stopped) {
+						return;
+					}
+					soundHandle = m_Queue.front();
+					m_Queue.pop_front();
+				}
+				// Does nothing if the sound was already loaded on another thread because it was needed before it got here. Load errors are reported when the sound is first used.
+				soundHandle->TryLoad();
+			}
+		}
+	};
+
+	/// Gets the loader for all sounds loaded in the background.
+	/// It's never destroyed, so if the game exits without stopping it, e.g. after an abort, its threads aren't destroyed while running, which would terminate the program.
+	BackgroundSoundLoader& GetBackgroundSoundLoader() {
+		static BackgroundSoundLoader* backgroundSoundLoader = new BackgroundSoundLoader();
+		return *backgroundSoundLoader;
+	}
+} // namespace
+
+bool SoundHandle::TryLoad() {
+	State expectedState = State::Queued;
+	if (!m_State.compare_exchange_strong(expectedState, State::Loading, std::memory_order_acquire)) {
+		return false;
+	}
+	FMOD::Sound* sound = nullptr;
+	const FMOD_RESULT result = g_AudioMan.GetAudioSystem()->createSound(m_Path.c_str(), FMOD_CREATESAMPLE | FMOD_3D, nullptr, &sound);
+	m_Sound = (result == FMOD_OK) ? sound : nullptr;
+	m_LoadResult = result;
+	m_State.store(State::Loaded, std::memory_order_release);
+	m_State.notify_all();
+	return true;
+}
+
+FMOD::Sound* SoundHandle::Get() {
+	if (m_State.load(std::memory_order_acquire) != State::Loaded && !TryLoad()) {
+		// Another thread is loading it right now.
+		m_State.wait(State::Loading, std::memory_order_acquire);
+	}
+	if (!m_Sound && !m_LoadErrorReported.exchange(true)) {
+		g_ConsoleMan.PrintString("ERROR: Failed to create sound because of FMOD error: " + std::string(FMOD_ErrorString(static_cast<FMOD_RESULT>(m_LoadResult))) + ". The path and name were: " + m_Path);
+	}
+	return m_Sound;
+}
+
+void ContentFile::StopBackgroundSoundLoading() {
+	GetBackgroundSoundLoader().Stop();
+}
+
+size_t ContentFile::GetBackgroundSoundLoadQueueSize() {
+	return GetBackgroundSoundLoader().GetQueueSize();
+}
+
+unsigned int ContentFile::GetBackgroundSoundLoadingThreadCount() {
+	return BackgroundSoundLoader::GetThreadCount();
 }
 
 int ContentFile::ReadProperty(const std::string_view& propName, Reader& reader) {
@@ -296,25 +417,22 @@ BITMAP* ContentFile::LoadAndReleaseBitmap(int conversionMode, const std::string&
 	return returnBitmap;
 }
 
-FMOD::Sound* ContentFile::GetAsSound(bool abortGameForInvalidSound, bool asyncLoading) {
+SoundHandle* ContentFile::GetAsSound(bool abortGameForInvalidSound, bool asyncLoading) {
 	if (m_DataPath.empty() || !g_AudioMan.IsAudioEnabled()) {
 		return nullptr;
 	}
-	FMOD::Sound* returnSample = nullptr;
-
-	std::unordered_map<std::string, FMOD::Sound*>::iterator foundSound = s_LoadedSamples.find(m_DataPath);
-	if (foundSound != s_LoadedSamples.end()) {
-		returnSample = (*foundSound).second;
-	} else {
-		returnSample = LoadAndReleaseSound(abortGameForInvalidSound, asyncLoading); // NOTE: This takes ownership of the sample file
-
-		// Insert the Sound object into the map, PASSING OVER OWNERSHIP OF THE LOADED FILE
-		s_LoadedSamples.try_emplace(m_DataPath, returnSample);
+	if (std::unordered_map<std::string, SoundHandle>::iterator foundSound = s_LoadedSamples.find(m_DataPath); foundSound != s_LoadedSamples.end()) {
+		SoundHandle* soundHandle = &foundSound->second;
+		if (!asyncLoading) {
+			// It may still be waiting to be loaded in the background, but it's wanted right away.
+			soundHandle->Get();
+		}
+		return soundHandle;
 	}
-	return returnSample;
+	return LoadAndReleaseSound(abortGameForInvalidSound, asyncLoading);
 }
 
-FMOD::Sound* ContentFile::LoadAndReleaseSound(bool abortGameForInvalidSound, bool asyncLoading) {
+SoundHandle* ContentFile::LoadAndReleaseSound(bool abortGameForInvalidSound, bool asyncLoading) {
 	if (m_DataPath.empty() || !g_AudioMan.IsAudioEnabled()) {
 		return nullptr;
 	}
@@ -343,18 +461,23 @@ FMOD::Sound* ContentFile::LoadAndReleaseSound(bool abortGameForInvalidSound, boo
 		g_ConsoleMan.PrintString("ERROR: " + errorMessage + m_DataPath);
 		return nullptr;
 	}
-	FMOD::Sound* returnSample = nullptr;
+	// The path may have changed to one with another extension above, which may already be in the map.
+	auto [soundEntry, newSound] = s_LoadedSamples.try_emplace(m_DataPath);
+	SoundHandle* soundHandle = &soundEntry->second;
+	if (!newSound) {
+		return soundHandle;
+	}
+	soundHandle->m_Path = m_DataPath;
 
-	FMOD_MODE fmodFlags = FMOD_CREATESAMPLE | FMOD_3D | (asyncLoading ? FMOD_NONBLOCKING : FMOD_DEFAULT);
-	FMOD_RESULT result = g_AudioMan.GetAudioSystem()->createSound(m_DataPath.c_str(), fmodFlags, nullptr, &returnSample);
-
-	if (result != FMOD_OK) {
-		const std::string errorMessage = "Failed to create sound because of FMOD error:\n" + std::string(FMOD_ErrorString(result)) + "\nThe path and name were: ";
+	if (asyncLoading) {
+		GetBackgroundSoundLoader().Enqueue(soundHandle);
+	} else if (soundHandle->TryLoad() && !soundHandle->m_Sound) {
+		const std::string errorMessage = "Failed to create sound because of FMOD error:\n" + std::string(FMOD_ErrorString(static_cast<FMOD_RESULT>(soundHandle->m_LoadResult))) + "\nThe path and name were: ";
 		RTEAssert(!abortGameForInvalidSound, errorMessage + "\n\n" + GetDataPathAndReaderPosition());
 		g_ConsoleMan.PrintString("ERROR: " + errorMessage + m_DataPath);
-		return returnSample;
+		soundHandle->m_LoadErrorReported = true;
 	}
-	return returnSample;
+	return soundHandle;
 }
 
 void ContentFile::ReloadBitmap(const std::string& filePath, int conversionMode) {

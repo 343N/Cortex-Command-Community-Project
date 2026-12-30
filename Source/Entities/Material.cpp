@@ -1,6 +1,9 @@
 #include "Material.h"
 #include "Constants.h"
 
+#include <algorithm>
+#include <limits>
+
 using namespace RTE;
 
 ConcreteClassInfo(Material, Entity, 0);
@@ -98,6 +101,50 @@ int Material::ReadProperty(const std::string_view& propName, Reader& reader) {
 	});
 
 	EndPropertyList;
+}
+
+bool Material::HasIdenticalProperties(const Material& other, bool sameDataModule) const {
+	if (sameDataModule) {
+		if (m_SettleMaterialIndex != other.m_SettleMaterialIndex || m_SpawnMaterialIndex != other.m_SpawnMaterialIndex) {
+			return false;
+		}
+	} else if (m_SettleMaterialIndex != 0 || m_SpawnMaterialIndex != 0 || other.m_SettleMaterialIndex != 0 || other.m_SpawnMaterialIndex != 0) {
+		return false;
+	}
+	return m_Priority == other.m_Priority && m_Piling == other.m_Piling && m_Integrity == other.m_Integrity && m_Restitution == other.m_Restitution && m_Friction == other.m_Friction && m_Stickiness == other.m_Stickiness &&
+	       m_VolumeDensity == other.m_VolumeDensity && m_PixelDensity == other.m_PixelDensity && m_GibImpulseLimitPerLiter == other.m_GibImpulseLimitPerLiter && m_GibWoundLimitPerLiter == other.m_GibWoundLimitPerLiter &&
+	       m_IsScrap == other.m_IsScrap && m_UseOwnColor == other.m_UseOwnColor && m_Color.GetIndex() == other.m_Color.GetIndex() && m_Color.GetR() == other.m_Color.GetR() && m_Color.GetG() == other.m_Color.GetG() &&
+	       m_Color.GetB() == other.m_Color.GetB() && m_FGTextureFile.GetDataPath() == other.m_FGTextureFile.GetDataPath() && m_BGTextureFile.GetDataPath() == other.m_BGTextureFile.GetDataPath();
+}
+
+float Material::GetPhysicalDifference(const Material& other) const {
+	// Integrity and density can span several orders of magnitude, so compare them on a logarithmic scale. Unbreakable (infinite integrity) materials are capped so they still compare sensibly.
+	auto logarithmicDifference = [](float lhs, float rhs) {
+		constexpr float maxComparedValue = 1.0E6F;
+		return std::abs(std::log1p(std::clamp(lhs, 0.0F, maxComparedValue)) - std::log1p(std::clamp(rhs, 0.0F, maxComparedValue)));
+	};
+	const bool unbreakable = m_Integrity == std::numeric_limits<float>::max();
+	const bool otherUnbreakable = other.m_Integrity == std::numeric_limits<float>::max();
+
+	float difference = 0.0F;
+	// Never substitute an unbreakable material for a breakable one or vice versa unless there's no other option, since that drastically changes how terrain behaves.
+	difference += (unbreakable != otherUnbreakable) ? 100.0F : 0.0F;
+	difference += logarithmicDifference(m_Integrity, other.m_Integrity) * 2.0F;
+	difference += logarithmicDifference(m_VolumeDensity, other.m_VolumeDensity) * 2.0F;
+	difference += std::abs(m_Restitution - other.m_Restitution);
+	difference += std::abs(m_Friction - other.m_Friction);
+	difference += std::abs(m_Stickiness - other.m_Stickiness);
+	difference += (m_IsScrap != other.m_IsScrap) ? 1.0F : 0.0F;
+	return difference;
+}
+
+void Material::ApplyMaterialMappings(const std::array<unsigned char, c_PaletteEntriesNumber>& materialMappings) {
+	if (m_SettleMaterialIndex != 0 && materialMappings[m_SettleMaterialIndex] != 0) {
+		m_SettleMaterialIndex = materialMappings[m_SettleMaterialIndex];
+	}
+	if (m_SpawnMaterialIndex != 0 && materialMappings[m_SpawnMaterialIndex] != 0) {
+		m_SpawnMaterialIndex = materialMappings[m_SpawnMaterialIndex];
+	}
 }
 
 int Material::Save(Writer& writer) const {

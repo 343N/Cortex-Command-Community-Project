@@ -183,6 +183,23 @@ namespace RTE {
 		/// @return A reference to the requested material. OWNERSHIP IS NOT TRANSFERRED!
 		Material const* GetMaterialFromID(unsigned char screen) { return screen >= 0 && screen < c_PaletteEntriesNumber && m_apMatPalette[screen] ? m_apMatPalette[screen] : m_apMatPalette[g_MaterialAir]; }
 
+		/// Translates the material indices referenced by the materials a data module added to the material palette (SettleMaterial and SpawnMaterial) through that data module's material mappings.
+		/// Should be called after the data module has finished loading, so all of its materials have been added and its material mappings are complete.
+		/// @param moduleID The ID of the data module that finished loading.
+		void ApplyMaterialMappingsToModuleMaterials(int moduleID);
+
+		/// Gets how many added materials shared a slot in the material palette with an existing material that has identical properties, instead of taking up a new slot.
+		/// @return The number of materials that shared a slot with an identical material.
+		int GetIdenticalSharedMaterialCount() const { return m_IdenticalSharedMaterialCount; }
+
+		/// Gets how many added materials were substituted with the closest matching existing material, because the material palette was full.
+		/// @return The number of materials substituted with the closest matching material.
+		int GetSubstitutedMaterialCount() const { return m_SubstitutedMaterialCount; }
+
+		/// Gets how many added materials were redefinitions of a material their own module had already added, and reused its slot in the material palette.
+		/// @return The number of redefined materials that reused their earlier definition's slot.
+		int GetRedefinedMaterialCount() const { return m_RedefinedMaterialCount; }
+
 		/// Indicates whether the scene wraps its scrolling around the X axis.
 		/// @return Whether the scene wraps around the X axis or not.
 		bool SceneWrapsX() const;
@@ -947,6 +964,36 @@ namespace RTE {
 		std::array<Material*, c_PaletteEntriesNumber> m_apMatPalette;
 		// The total number of added materials so far
 		int m_MaterialCount;
+		int m_IdenticalSharedMaterialCount; //!< The number of added materials that shared a slot with an existing material that has identical properties.
+		int m_SubstitutedMaterialCount; //!< The number of added materials that were substituted with the closest matching existing material because the material palette was full.
+		int m_RedefinedMaterialCount; //!< The number of added materials that were redefinitions of a material their own module had already added, and reused its slot.
+
+		/// Gets whether a slot in the material palette can be shared by other materials, or used as a substitute for them. Slots of materials with special meanings in the engine (e.g. air, gold, doors) can't.
+		/// @param materialIndex The index of the slot.
+		/// @return Whether the slot can be shared.
+		static bool IsMaterialSlotShareable(int materialIndex) { return materialIndex != g_MaterialAir && materialIndex != g_MaterialOutOfBounds && materialIndex != g_MaterialGold && materialIndex != g_MaterialDoor; }
+
+		/// Finds a free slot in the material palette, starting at the requested index and looping around the palette if necessary.
+		/// @param requestedIndex The index the material requested.
+		/// @return The index of a free slot, or -1 if the material palette is full.
+		int FindFreeMaterialSlot(int requestedIndex) const;
+
+		/// Finds the slot of a material with the same name and identical properties that the same data module already added to the material palette, so a redefinition of it can reuse that slot.
+		/// Unlike FindIdenticalMaterialSlot, this also matches materials that reference other materials, since within one data module those references mean the same thing.
+		/// @param material The material that may be a redefinition.
+		/// @param moduleID The ID of the data module the material is being added by.
+		/// @return The index of the slot to reuse, or -1 if the material isn't a redefinition of one already in the material palette.
+		int FindRedefinedMaterialSlot(const Material& material, int moduleID) const;
+
+		/// Finds a material in the material palette that has identical properties to the passed in one, so they can share a slot.
+		/// @param material The material to find an identical material for.
+		/// @return The index of the identical material, or -1 if there is none.
+		int FindIdenticalMaterialSlot(const Material& material) const;
+
+		/// Finds the material in the material palette with the most similar physical properties to the passed in one, to substitute it when the material palette is full.
+		/// @param material The material to find the closest matching material for.
+		/// @return The index of the closest matching material, or -1 if there is none.
+		int FindClosestMaterialSlot(const Material& material) const;
 
 		// Non original materials added by inheritance
 		std::vector<Material*> m_MaterialCopiesVector;

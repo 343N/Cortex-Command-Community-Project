@@ -53,6 +53,7 @@ void GameActivity::Clear() {
 		m_ObservationTarget[player].Reset();
 		m_DeathViewTarget[player].Reset();
 		m_ActorSelectTimer[player].Reset();
+		m_ActorSelectLocked[player] = false;
 		m_ActorCursor[player].Reset();
 		m_pLastMarkedActor[player] = 0;
 		m_LandingZone[player].Reset();
@@ -1202,6 +1203,7 @@ void GameActivity::Update() {
 					}
 
 					m_ViewState[player] = ViewState::ActorSelect;
+					m_ActorSelectLocked[player] = false;
 					g_FrameMan.ClearScreenText(ScreenOfPlayer(player));
 				}
 			} else {
@@ -1231,6 +1233,11 @@ void GameActivity::Update() {
 			g_FrameMan.SetScreenText("Select a body to switch control to...", ScreenOfPlayer(player));
 			// Get cursor input
 			m_PlayerController[player].RelativeCursorMovement(m_ActorCursor[player]);
+
+			// Pressing the other actor switch button while holding one locks this mode on, since the controller then ignores the releases of both buttons that would otherwise end it.
+			if (m_PlayerController[player].IsState(ACTOR_BRAIN)) {
+				m_ActorSelectLocked[player] = true;
+			}
 
 			// Find the actor closest to the cursor, if any within the radius
 			Vector markedDistance;
@@ -2090,7 +2097,8 @@ void GameActivity::DrawGUI(BITMAP* pTargetBitmap, const Vector& targetPos, int w
 	// Draw actor picking crosshairs if applicable
 	if (m_ViewState[PoS] == ViewState::ActorSelect && m_IsActive[PoS] && m_IsHuman[PoS]) {
 		Vector center = m_ActorCursor[PoS] - targetPos;
-		circle(pTargetBitmap, center.m_X, center.m_Y, m_CursorTimer.AlternateReal(150) ? 6 : 8, g_YellowGlowColor);
+		// The cursor flashes while the actor switch button is held, and stays still once actor select mode is locked on.
+		circle(pTargetBitmap, center.m_X, center.m_Y, (m_ActorSelectLocked[PoS] || !m_CursorTimer.AlternateReal(150)) ? 8 : 6, g_YellowGlowColor);
 		// Add pixel glow area around it, in scene coordinates
 		g_PostProcessMan.RegisterGlowArea(m_ActorCursor[PoS], 10);
 		/* Crosshairs

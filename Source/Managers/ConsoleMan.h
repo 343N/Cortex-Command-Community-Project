@@ -80,6 +80,10 @@ namespace RTE {
 		/// @param altFileExtension The alternative file extension to the path that produced the warning (e.g. if file is ".bmp", alternative extension is ".png").
 		void AddLoadWarningLogExtensionMismatchEntry(const std::string& pathToLog, const std::string& readerPosition = "", const std::string& altFileExtension = "");
 
+		/// Adds a general entry to the loading warning log, for non-fatal problems produced during loading.
+		/// @param newEntry The warning to log.
+		void AddLoadWarningLogEntry(const std::string& newEntry) { m_LoadWarningLog.emplace(newEntry); }
+
 		/// Writes the entire loading warning log to a file.
 		/// @param filePath The filename of the file to write to.
 		void SaveLoadWarningLog(const std::string& filePath);

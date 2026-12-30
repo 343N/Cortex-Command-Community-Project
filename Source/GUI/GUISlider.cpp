@@ -1,6 +1,8 @@
 #include "GUI.h"
 #include "GUISlider.h"
 
+#include <cmath>
+
 using namespace RTE;
 
 GUISlider::GUISlider(GUIManager* Manager, GUIControlManager* ControlManager) :
@@ -282,16 +284,7 @@ void GUISlider::OnMouseDown(int X, int Y, int Buttons, int Modifier) {
 	}
 
 	m_KnobPosition = std::clamp(m_KnobPosition, m_EndThickness, Size - m_KnobSize - m_EndThickness);
-
-	// Calculate the new value
-	int Area = Size - m_KnobSize;
-	if (Area > 0) {
-		float p = (float)m_KnobPosition / (float)(Area);
-		int MaxRange = (m_Maximum - m_Minimum);
-		m_Value = (float)MaxRange * p + m_Minimum;
-	}
-
-	m_Value = std::clamp(m_Value, m_Minimum, m_Maximum);
+	CalculateValue(Size);
 
 	// If the value has changed, add the "Changed" notification
 	if (m_Value != m_OldValue) {
@@ -338,25 +331,9 @@ void GUISlider::OnMouseMove(int X, int Y, int Buttons, int Modifier) {
 		int Delta = m_KnobGrabPos - (MousePos - KnobTop);
 		m_KnobPosition -= Delta;
 
-		// Clamp the knob position
-		m_KnobPosition = std::max(m_KnobPosition, 0);
-		m_KnobPosition = std::min(m_KnobPosition, Size - m_KnobSize);
-
-		// Calculate the new value
-		int Area = Size - m_KnobSize;
-		if (Area > 0) {
-			float p = (float)m_KnobPosition / (float)(Area);
-			int MaxRange = (m_Maximum - m_Minimum);
-			m_Value = (float)MaxRange * p + m_Minimum;
-		}
-
-		// Clamp the value
-		m_Value = std::max(m_Value, m_Minimum);
-		m_Value = std::min(m_Value, m_Maximum);
-
-		// Clamp the knob position again for the graphics
-		m_KnobPosition = std::max(m_KnobPosition, m_EndThickness);
-		m_KnobPosition = std::min(m_KnobPosition, Size - m_KnobSize - m_EndThickness);
+		// Clamp the knob position to the track and calculate the new value from it
+		m_KnobPosition = std::clamp(m_KnobPosition, m_EndThickness, Size - m_KnobSize - m_EndThickness);
+		CalculateValue(Size);
 
 		// If the value has changed, add the "Changed" notification
 		if (m_Value != m_OldValue) {
@@ -384,6 +361,16 @@ void GUISlider::OnMouseWheelChange(int x, int y, int modifier, int mouseWheelCha
 
 GUIPanel* GUISlider::GetPanel() {
 	return this;
+}
+
+void GUISlider::CalculateValue(int size) {
+	// Uses the same track as CalculateKnob, so the value matches where the knob is drawn. Rounding lets both ends of the track reach the minimum and maximum exactly.
+	const int trackLength = size - m_KnobSize - (m_EndThickness * 2);
+	if (trackLength > 0) {
+		const float knobRatio = static_cast<float>(m_KnobPosition - m_EndThickness) / static_cast<float>(trackLength);
+		m_Value = m_Minimum + static_cast<int>(std::lround(static_cast<float>(m_Maximum - m_Minimum) * knobRatio));
+	}
+	m_Value = std::clamp(m_Value, m_Minimum, m_Maximum);
 }
 
 void GUISlider::CalculateKnob() {

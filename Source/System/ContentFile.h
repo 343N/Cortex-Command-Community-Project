@@ -3,6 +3,8 @@
 #include "Serializable.h"
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <unordered_map>
 #include <string>
 #include <vector>
@@ -13,6 +15,39 @@ namespace FMOD {
 struct BITMAP;
 
 namespace RTE {
+
+	/// A sound file that is loaded into FMOD on a background thread, shared by everything that uses the same file. Valid until the game shuts down.
+	/// Sounds are loaded in the background so the game doesn't have to wait for thousands of them to load before it can start. A sound that's needed before it has loaded is loaded right away instead.
+	class SoundHandle {
+		friend class ContentFile;
+
+	public:
+		/// Gets the FMOD sound. If no background thread has started loading it yet, it's loaded right away on the calling thread, and if one is loading it right now, this waits for it to finish.
+		/// @return The FMOD sound, or nullptr if it failed to load.
+		FMOD::Sound* Get();
+
+		/// Gets the FMOD sound only if it has already finished loading, without loading it or waiting for it.
+		/// @return The FMOD sound, or nullptr if it hasn't finished loading or failed to load.
+		FMOD::Sound* GetIfLoaded() const { return (m_State.load(std::memory_order_acquire) == State::Loaded) ? m_Sound : nullptr; }
+
+		/// Loads the sound into FMOD on the calling thread, unless another thread has already started loading it. Unlike Get, this doesn't report load errors or wait for another thread.
+		/// @return Whether this call loaded the sound.
+		bool TryLoad();
+
+	private:
+		/// The loading states of a sound. A sound only ever moves forwards through these.
+		enum class State : uint8_t {
+			Queued,
+			Loading,
+			Loaded
+		};
+
+		std::string m_Path; //!< The path of the sound file.
+		std::atomic<State> m_State = State::Queued; //!< The loading state of the sound. Whichever thread moves it from Queued to Loading is the one that loads the sound.
+		FMOD::Sound* m_Sound = nullptr; //!< The loaded FMOD sound. Only safe to read once the state is Loaded.
+		int m_LoadResult = 0; //!< The FMOD_RESULT of loading the sound. Only safe to read once the state is Loaded.
+		std::atomic<bool> m_LoadErrorReported = false; //!< Whether a failure to load the sound has already been reported, so it's only reported once.
+	};
 
 	/// A representation of a content file that is stored directly on disk.
 	class ContentFile : public Serializable {
@@ -59,6 +94,18 @@ namespace RTE {
 
 		/// Frees all loaded data used by all ContentFile instances. This should ONLY be done when quitting the app, or after everything else is completely destroyed.
 		static void FreeAllLoaded();
+
+		/// Stops the background threads that load sounds, waiting for any sounds they're loading right now. Sounds that haven't been loaded yet will be loaded when they're first used.
+		/// Must be called before the FMOD system is released.
+		static void StopBackgroundSoundLoading();
+
+		/// Gets how many sounds are waiting to be loaded by the background threads.
+		/// @return The number of sounds waiting to be loaded in the background.
+		static size_t GetBackgroundSoundLoadQueueSize();
+
+		/// Gets the number of background threads that load sounds.
+		/// @return The number of background sound loading threads.
+		static unsigned int GetBackgroundSoundLoadingThreadCount();
 #pragma endregion
 
 #pragma region Getters and Setters
@@ -145,11 +192,11 @@ namespace RTE {
 			return returnBitmaps;
 		}
 
-		/// Gets the data represented by this ContentFile object as an FMOD FSOUND_SAMPLE, loading it into the static maps if it's not already loaded. Ownership of the FSOUND_SAMPLE is NOT transferred!
+		/// Gets the data represented by this ContentFile object as a sound, adding it to the static maps if it's not already there. Ownership of the sound is NOT transferred!
 		/// @param abortGameForInvalidSound Whether to abort the game if the sound couldn't be added, or just show a console error. Default true.
-		/// @param asyncLoading Whether to enable FMOD asynchronous loading or not. Should be disabled for loading audio files with Lua AddSound.
-		/// @return Pointer to the FSOUND_SAMPLE loaded from disk.
-		FMOD::Sound* GetAsSound(bool abortGameForInvalidSound = true, bool asyncLoading = true);
+		/// @param asyncLoading Whether to load the sound on a background thread or right away. Should be disabled for loading audio files with Lua AddSound.
+		/// @return Pointer to the SoundHandle of the sound, or nullptr if the sound file couldn't be found.
+		SoundHandle* GetAsSound(bool abortGameForInvalidSound = true, bool asyncLoading = true);
 #pragma endregion
 
 	private:
@@ -172,7 +219,7 @@ namespace RTE {
 
 		static std::unordered_map<size_t, std::string> s_PathHashes; //!< Static map containing the hash values of paths of all loaded data files.
 		static std::array<std::unordered_map<std::string, BITMAP*>, BitDepths::BitDepthCount> s_LoadedBitmaps; //!< Static map containing all the already loaded BITMAPs and their paths for each bit depth.
-		static std::unordered_map<std::string, FMOD::Sound*> s_LoadedSamples; //!< Static map containing all the already loaded FSOUND_SAMPLEs and their paths.
+		static std::unordered_map<std::string, SoundHandle> s_LoadedSamples; //!< Static map containing all the sounds and their paths, whether they've finished loading or not. Elements are never removed, so pointers to them stay valid.
 
 		std::string m_DataPath; //!< The path to this ContentFile's data file. In the case of an animation, this filename/name will be appended with 000, 001, 002 etc.
 		std::string m_DataPathExtension; //!< The extension of the data file of this ContentFile's path.
@@ -213,11 +260,11 @@ namespace RTE {
 		/// @return Pointer to the BITMAP loaded from disk.
 		BITMAP* LoadAndReleaseBitmap(int conversionMode = 0, const std::string& dataPathToSpecificFrame = "");
 
-		/// Loads and transfers the data represented by this ContentFile object as an FMOD FSOUND_SAMPLE. Ownership of the FSOUND_SAMPLE is NOT transferred!
+		/// Checks that the sound file represented by this ContentFile object exists, adds it to the static map of sounds, and either queues it to be loaded on a background thread or loads it right away.
 		/// @param abortGameForInvalidSound Whether to abort the game if the sound couldn't be added, or just show a console error. Default true.
-		/// @param asyncLoading Whether to enable FMOD asynchronous loading or not. Should be disabled for loading audio files with Lua AddSound.
-		/// @return Pointer to the FSOUND_SAMPLE loaded from disk.
-		FMOD::Sound* LoadAndReleaseSound(bool abortGameForInvalidSound = true, bool asyncLoading = true);
+		/// @param asyncLoading Whether to load the sound on a background thread or right away. Should be disabled for loading audio files with Lua AddSound.
+		/// @return Pointer to the SoundHandle of the sound, or nullptr if the sound file couldn't be found.
+		SoundHandle* LoadAndReleaseSound(bool abortGameForInvalidSound = true, bool asyncLoading = true);
 
 		/// Reloads a specific BITMAP in the cache from disk, allowing any changes to be reflected at runtime.
 		/// @param filePath The filepath to the bitmap we want to reload.

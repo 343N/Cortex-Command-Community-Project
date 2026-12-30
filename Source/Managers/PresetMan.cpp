@@ -3,6 +3,7 @@
 
 #include "PresetMan.h"
 #include "DataModule.h"
+#include "ContentFile.h"
 #include "SceneObject.h"
 #include "Loadout.h"
 #include "ACraft.h"
@@ -14,6 +15,7 @@
 // #include "Atom.h"
 
 #include "ConsoleMan.h"
+#include "SceneMan.h"
 #include "LoadingScreen.h"
 #include "SettingsMan.h"
 #include "System.h"
@@ -23,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <format>
 #include <memory>
 #include <system_error>
@@ -171,6 +174,8 @@ bool PresetMan::LoadDataModule(const std::string& moduleName, bool official, boo
 		RTEAbort("Failed to find the " + moduleName + " Data Module!");
 		return false;
 	}
+	// Now that all of the module's materials have been added and its material mappings are complete, translate the material indices its materials reference.
+	g_SceneMan.ApplyMaterialMappingsToModuleMaterials(GetModuleID(moduleName));
 	newModule = nullptr;
 	return true;
 }
@@ -212,7 +217,17 @@ bool PresetMan::LoadAllDataModules() {
 		const std::string modDirectory = System::GetWorkingDirectory() + System::GetModDirectory();
 		std::copy_if(std::filesystem::directory_iterator(modDirectory), std::filesystem::directory_iterator(), std::back_inserter(modDirectoryFolders),
 		             [](auto dirEntry) { return std::filesystem::is_directory(dirEntry); });
-		std::sort(modDirectoryFolders.begin(), modDirectoryFolders.end());
+		// Load mods in alphabetical order regardless of the case of their folder names, so e.g. "aal.rte" doesn't load after "Zombies.rte". Names that only differ in case are ordered by their exact names, so the order is always the same.
+		auto lowercasePath = [](const std::filesystem::directory_entry& directoryEntry) {
+			std::string path = directoryEntry.path().generic_string();
+			std::transform(path.begin(), path.end(), path.begin(), [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+			return path;
+		};
+		std::sort(modDirectoryFolders.begin(), modDirectoryFolders.end(), [&lowercasePath](const std::filesystem::directory_entry& lhs, const std::filesystem::directory_entry& rhs) {
+			const std::string lhsLowercase = lowercasePath(lhs);
+			const std::string rhsLowercase = lowercasePath(rhs);
+			return (lhsLowercase != rhsLowercase) ? lhsLowercase < rhsLowercase : lhs.path() < rhs.path();
+		});
 
 		for (const std::filesystem::directory_entry& directoryEntry: modDirectoryFolders) {
 			std::string directoryEntryPath = directoryEntry.path().generic_string();
@@ -330,6 +345,11 @@ bool PresetMan::LoadAllDataModules() {
 		}
 	}
 
+	// Sounds keep loading in the background after this, while the game runs. Any that are needed before then are loaded right away instead.
+	if (const size_t queuedSoundCount = ContentFile::GetBackgroundSoundLoadQueueSize(); queuedSoundCount > 0) {
+		LoadingScreen::WriteToLoadingLogs(std::format("{} sounds are still waiting to be loaded in the background on {} threads", queuedSoundCount, ContentFile::GetBackgroundSoundLoadingThreadCount()));
+	}
+
 	// Write out a summary of where all the module loading time went.
 	const std::chrono::steady_clock::duration allModulesLoadTime = std::chrono::steady_clock::now() - moduleLoadTimerStart;
 	const LoadingProfiler::Totals& profilerTotals = LoadingProfiler::GetTotals();
@@ -376,6 +396,8 @@ bool PresetMan::LoadAllDataModules() {
 	                                              g_ThreadMan.GetPriorityThreadPool().get_thread_count(), modulePrefetchDistance));
 	LoadingScreen::WriteToLoadingLogs(std::format("Prefetched file cache (PNGs and INIs): {} files taken from memory, {} read from disk instead, peak cache size {:.1f} MB", PrefetchedFileCache::GetHitCount(), PrefetchedFileCache::GetMissCount(),
 	                                              static_cast<double>(PrefetchedFileCache::GetPeakCachedByteCount()) / 1e6));
+	LoadingScreen::WriteToLoadingLogs(std::format("Material palette: {} materials share a slot with an identical material, {} redefinitions of a material by the same module reuse its slot, {} were substituted with the closest matching material because the palette was full (see LogLoadingWarning.txt)",
+	                                              g_SceneMan.GetIdenticalSharedMaterialCount(), g_SceneMan.GetRedefinedMaterialCount(), g_SceneMan.GetSubstitutedMaterialCount()));
 	LoadingScreen::WriteToLoadingLogs(std::format("Working tree scan at startup (not included above): {:.1f}ms, {} entries", toMilliseconds(System::GetWorkingTreeScanTime()), System::GetWorkingTreeSize()));
 
 	if (g_SettingsMan.IsMeasuringModuleLoadTime()) {

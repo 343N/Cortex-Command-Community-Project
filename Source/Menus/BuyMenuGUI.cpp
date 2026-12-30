@@ -32,7 +32,25 @@
 #include "ACraft.h"
 #include "System.h"
 
+#include <algorithm>
+#include <numeric>
+#include <string>
+#include <vector>
+
 using namespace RTE;
+
+namespace {
+	/// Shop list items of loadouts store the loadout's index in the loadout list as their extra index, so the right loadout is deployed when the item is picked, even when module group items are in between.
+	/// It's encoded as a negative number, since module group items store their non-negative module ID, and -1 means no extra index.
+	/// @param loadoutIndex The index of the loadout in the loadout list.
+	/// @return The extra index to store in the shop list item.
+	int EncodeLoadoutItemIndex(int loadoutIndex) { return -2 - loadoutIndex; }
+
+	/// Gets the index of the loadout in the loadout list from the extra index of its shop list item.
+	/// @param extraIndex The extra index of the shop list item.
+	/// @return The index of the loadout in the loadout list, or -1 if the item isn't a loadout.
+	int DecodeLoadoutItemIndex(int extraIndex) { return extraIndex <= -2 ? -2 - extraIndex : -1; }
+} // namespace
 
 BITMAP* BuyMenuGUI::s_pCursor = 0;
 
@@ -383,7 +401,17 @@ bool BuyMenuGUI::LoadAllLoadoutsFromFile() {
 			m_Loadouts.push_back(newLoad);
 	}
 
-	if (m_NativeTechModule > 0) {
+	if (m_NativeTechModule <= 0 && m_MetaPlayer == Players::NoPlayer) {
+		// With all factions (-All-), make the loadouts of every module available. They're grouped by module when listed, see AddPresetsToItemList.
+		std::list<Entity*> loadoutPresets;
+		g_PresetMan.GetAllOfType(loadoutPresets, "Loadout");
+		for (const Entity* loadoutPresetEntity: loadoutPresets) {
+			// Skip loadouts without any cargo, e.g. because the items they referenced couldn't be found, since they can't be bought or shown.
+			if (const Loadout* loadoutPreset = dynamic_cast<const Loadout*>(loadoutPresetEntity); loadoutPreset && !const_cast<Loadout*>(loadoutPreset)->GetCargoList()->empty()) {
+				m_Loadouts.push_back(*loadoutPreset);
+			}
+		}
+	} else if (m_NativeTechModule > 0) {
 		// Then try to get the different standard Loadouts for this' player's native tech module if it's not -All-
 		const Loadout* pDefaultLoadoutPreset = dynamic_cast<const Loadout*>(g_PresetMan.GetEntityPreset("Loadout", "Default", m_NativeTechModule));
 		// Add it to the Loadout list - it will be copied inside so no worry about passing in a preset instance
@@ -1072,7 +1100,7 @@ void BuyMenuGUI::Update() {
 			if (m_pSaveButton->HasFocus())
 				SaveCurrentLoadout();
 			else if (m_pClearButton->HasFocus() && m_Loadouts.size() != 0) {
-				m_Loadouts.pop_back();
+				RemoveLastLoadout();
 				// Update the list of loadout presets so the removal shows up
 				CategoryChange();
 				// Set focus back on the save button (CatChange changed it)
@@ -1261,7 +1289,7 @@ void BuyMenuGUI::Update() {
 			// User pressed on a loadout set, so load it into the menu
 			else if (pItem && m_MenuCategory == SETS) {
 				// Beep if there's an error
-				if (!DeployLoadout(m_ListItemIndex))
+				if (!DeployLoadout(DecodeLoadoutItemIndex(pItem->m_ExtraIndex)))
 					g_GUISound.UserErrorSound()->Play(m_pController->GetPlayer());
 			}
 			// User mashed button on a regular shop item, add it to cargo, or select craft
@@ -1544,7 +1572,7 @@ void BuyMenuGUI::Update() {
 			if (anEvent.GetControl() == m_pClearButton) {
 				m_pClearButton->SetFocus();
 				if (!m_Loadouts.empty())
-					m_Loadouts.pop_back();
+					RemoveLastLoadout();
 				// Update the list of loadout presets so the removal shows up
 				CategoryChange();
 				// Save new loadout config to file
@@ -1616,7 +1644,7 @@ void BuyMenuGUI::Update() {
 					// Special case: user clicked on a loadout set, so load it into the menu
 					else if (pItem && m_MenuCategory == SETS) {
 						// Beep if there's an error
-						if (!DeployLoadout(m_ListItemIndex))
+						if (!DeployLoadout(DecodeLoadoutItemIndex(pItem->m_ExtraIndex)))
 							g_GUISound.UserErrorSound()->Play(m_pController->GetPlayer());
 					}
 					// Normal: only add an item if there's an entity attached to the list item
@@ -1878,8 +1906,14 @@ void BuyMenuGUI::CategoryChange(bool focusOnCategoryTabs) {
 		m_Logo->SetVisible(false);
 		m_pSaveButton->SetVisible(true);
 		m_pClearButton->SetVisible(true);
-		// Add and done!
 		AddPresetsToItemList();
+
+		// Set the last saved index for this category so the menu scrolls back to it, the same as the other categories do. Otherwise the list stays scrolled to the bottom after it's refilled, e.g. when expanding a module group.
+		m_pShopList->SetSelectedIndex(m_CategoryItemIndex[m_MenuCategory]);
+		m_ListItemIndex = m_CategoryItemIndex[m_MenuCategory];
+		if (focusOnCategoryTabs) {
+			m_pShopList->ScrollToSelected();
+		}
 		return;
 	}
 	// Hide the sets buttons otherwise
@@ -1912,11 +1946,37 @@ void BuyMenuGUI::CategoryChange(bool focusOnCategoryTabs) {
 		AddObjectsToItemList(catalogList, "HeldDevice", {"Shields"});
 	}
 
+	// Show the module groupings sorted alphabetically by the names shown on their headers, rather than in load order.
+	// The native tech module (the faction picked for this team) is shown at the very top, followed by the base module, then all the others.
+	// The base module's items don't get a header when they're shown first, but they do when the native tech module is shown above them, so they don't look like they belong to it.
+	std::vector<std::string> lowercaseModuleNames(catalogList.size());
+	for (int moduleID = 0; moduleID < catalogList.size(); ++moduleID) {
+		if (const DataModule* dataModule = g_PresetMan.GetDataModule(moduleID)) {
+			lowercaseModuleNames[moduleID] = dataModule->GetFriendlyName();
+			std::transform(lowercaseModuleNames[moduleID].begin(), lowercaseModuleNames[moduleID].end(), lowercaseModuleNames[moduleID].begin(), ::tolower);
+		}
+	}
+	const bool nativeTechModuleFirst = m_NativeTechModule > 0 && m_NativeTechModule < catalogList.size() && !catalogList[m_NativeTechModule].empty();
+	std::vector<int> sortedModuleIDs;
+	sortedModuleIDs.reserve(catalogList.size());
+	if (nativeTechModuleFirst) {
+		sortedModuleIDs.emplace_back(m_NativeTechModule);
+	}
+	const size_t firstAlphabeticallySortedModule = sortedModuleIDs.size() + 1;
+	for (int moduleID = 0; moduleID < catalogList.size(); ++moduleID) {
+		if (!nativeTechModuleFirst || moduleID != m_NativeTechModule) {
+			sortedModuleIDs.emplace_back(moduleID);
+		}
+	}
+	if (sortedModuleIDs.size() > firstAlphabeticallySortedModule) {
+		std::stable_sort(sortedModuleIDs.begin() + firstAlphabeticallySortedModule, sortedModuleIDs.end(), [&lowercaseModuleNames](int lhs, int rhs) { return lowercaseModuleNames[lhs] < lowercaseModuleNames[rhs]; });
+	}
+
 	SceneObject* pSObject = 0;
 	const DataModule* pModule = 0;
 	GUIBitmap* pItemBitmap = 0;
 	std::list<SceneObject*> tempList;
-	for (int moduleID = 0; moduleID < catalogList.size(); ++moduleID) {
+	for (int moduleID: sortedModuleIDs) {
 		// Don't add an empty module grouping
 		if (!catalogList[moduleID].empty()) {
 			tempList.clear();
@@ -1932,8 +1992,9 @@ void BuyMenuGUI::CategoryChange(bool focusOnCategoryTabs) {
 
 			// Don't add anyhting to the real buy item list if the current module didn't yield any valid items
 			if (!tempList.empty()) {
-				// Add the DataModule separator in the shop list, with appropriate name and perhaps icon? Don't add for first base module
-				if (moduleID != 0 && (pModule = g_PresetMan.GetDataModule(moduleID))) {
+				// Add the DataModule separator in the shop list, with appropriate name and perhaps icon? Don't add for the base module, unless the native tech module is shown above it.
+				const bool showModuleHeader = moduleID != 0 || nativeTechModuleFirst;
+				if (showModuleHeader && (pModule = g_PresetMan.GetDataModule(moduleID))) {
 					pItemBitmap = pModule->GetIcon() ? new AllegroBitmap(pModule->GetIcon()) : 0;
 					// Passing in ownership of the bitmap, making uppercase the name
 					std::string name = pModule->GetFriendlyName();
@@ -1941,8 +2002,8 @@ void BuyMenuGUI::CategoryChange(bool focusOnCategoryTabs) {
 					m_pShopList->AddItem(name, m_aExpandedModules[moduleID] ? "-" : "+", pItemBitmap, 0, moduleID);
 				}
 
-				// If the module is expanded, add all the items within it below
-				if (moduleID == 0 || m_aExpandedModules[moduleID]) {
+				// If the module is expanded, add all the items within it below. The base module's items are always shown when it has no header to expand it with.
+				if (!showModuleHeader || m_aExpandedModules[moduleID]) {
 					// Transfer from the temp intermediate list to the real gui list
 					for (std::list<SceneObject*>::iterator tItr = tempList.begin(); tItr != tempList.end(); ++tItr) {
 						// Get a good icon and wrap it, while not passing ownership into the AllegroBitmap
@@ -2175,14 +2236,86 @@ void BuyMenuGUI::AddObjectsToItemList(std::vector<std::list<Entity*>>& moduleLis
 }
 
 void BuyMenuGUI::AddPresetsToItemList() {
+	// With a faction picked, just list all the loadouts in order.
+	if (m_NativeTechModule > 0) {
+		for (int loadoutIndex = 0; loadoutIndex < m_Loadouts.size(); ++loadoutIndex) {
+			AddPresetToItemList(loadoutIndex);
+		}
+		return;
+	}
+
+	// With all factions, list the user made loadouts first, then the base module's and any without a valid module, all without a header, like the base module's items in the other categories.
+	// Then list the loadouts of every other module grouped under their module's header, sorted alphabetically by module name.
+	const int moduleCount = g_PresetMan.GetTotalModuleCount();
+	std::vector<int> userMadeLoadouts;
+	std::vector<int> ungroupedLoadouts;
+	std::vector<std::vector<int>> loadoutsByModule(moduleCount);
+	for (int loadoutIndex = 0; loadoutIndex < m_Loadouts.size(); ++loadoutIndex) {
+		const Loadout& loadout = m_Loadouts[loadoutIndex];
+		const int moduleID = loadout.GetModuleID();
+		if (loadout.GetPresetName() == "None") {
+			userMadeLoadouts.emplace_back(loadoutIndex);
+		} else if (moduleID <= 0 || moduleID >= moduleCount) {
+			ungroupedLoadouts.emplace_back(loadoutIndex);
+		} else {
+			loadoutsByModule[moduleID].emplace_back(loadoutIndex);
+		}
+	}
+	for (int loadoutIndex: userMadeLoadouts) {
+		AddPresetToItemList(loadoutIndex);
+	}
+	for (int loadoutIndex: ungroupedLoadouts) {
+		AddPresetToItemList(loadoutIndex);
+	}
+
+	std::vector<std::pair<std::string, int>> sortedModules;
+	for (int moduleID = 1; moduleID < moduleCount; ++moduleID) {
+		if (!loadoutsByModule[moduleID].empty()) {
+			std::string lowercaseModuleName = g_PresetMan.GetDataModule(moduleID)->GetFriendlyName();
+			std::transform(lowercaseModuleName.begin(), lowercaseModuleName.end(), lowercaseModuleName.begin(), ::tolower);
+			sortedModules.emplace_back(lowercaseModuleName, moduleID);
+		}
+	}
+	std::stable_sort(sortedModules.begin(), sortedModules.end(), [](const std::pair<std::string, int>& lhs, const std::pair<std::string, int>& rhs) { return lhs.first < rhs.first; });
+
+	for (const auto& [lowercaseModuleName, moduleID]: sortedModules) {
+		// Add the module group item, which can be picked to expand or collapse the module's loadouts, the same as in the other categories.
+		const DataModule* dataModule = g_PresetMan.GetDataModule(moduleID);
+		GUIBitmap* moduleIcon = dataModule->GetIcon() ? new AllegroBitmap(dataModule->GetIcon()) : nullptr;
+		std::string moduleName = dataModule->GetFriendlyName();
+		std::transform(moduleName.begin(), moduleName.end(), moduleName.begin(), ::toupper);
+		m_pShopList->AddItem(moduleName, m_aExpandedModules[moduleID] ? "-" : "+", moduleIcon, nullptr, moduleID);
+
+		if (m_aExpandedModules[moduleID]) {
+			for (int loadoutIndex: loadoutsByModule[moduleID]) {
+				AddPresetToItemList(loadoutIndex);
+			}
+		}
+	}
+}
+
+void BuyMenuGUI::RemoveLastLoadout() {
+	for (int loadoutIndex = static_cast<int>(m_Loadouts.size()) - 1; loadoutIndex >= 0; --loadoutIndex) {
+		if (m_Loadouts[loadoutIndex].GetPresetName() == "None") {
+			m_Loadouts.erase(m_Loadouts.begin() + loadoutIndex);
+			return;
+		}
+	}
+	if (!m_Loadouts.empty()) {
+		m_Loadouts.pop_back();
+	}
+}
+
+void BuyMenuGUI::AddPresetToItemList(int loadoutIndex) {
 	GUIBitmap* pItemBitmap = 0;
 	std::string loadoutLabel;
 	float loadoutCost;
 	const Actor* pPassenger = 0;
 	char costString[256];
 
-	// Go through all the presets, making intelligible list items from then for the GUI item list
-	for (std::vector<Loadout>::iterator lItr = m_Loadouts.begin(); lItr != m_Loadouts.end(); ++lItr) {
+	// Make an intelligible list item from the preset for the GUI item list
+	{
+		std::vector<Loadout>::iterator lItr = m_Loadouts.begin() + loadoutIndex;
 		loadoutLabel.clear();
 		loadoutCost = 0;
 		pItemBitmap = 0;
@@ -2217,8 +2350,8 @@ void BuyMenuGUI::AddPresetsToItemList() {
 		// Get a good icon and wrap it, while not passing ownership into the AllegroBitmap
 		// We're trying to pick the icon of the first passenger, or the first item if there's no passengers in the loadout
 		pItemBitmap = new AllegroBitmap(pPassenger ? const_cast<Actor*>(pPassenger)->GetGraphicalIcon() : const_cast<SceneObject*>((*lItr).GetCargoList()->front())->GetGraphicalIcon());
-		// Passing in ownership of the bitmap, but not of the pSpriteObj
-		m_pShopList->AddItem(loadoutLabel, costString, pItemBitmap, 0);
+		// Passing in ownership of the bitmap, but not of the pSpriteObj. The loadout's index is stored in the item, so the right loadout is deployed when it's picked.
+		m_pShopList->AddItem(loadoutLabel, costString, pItemBitmap, 0, EncodeLoadoutItemIndex(loadoutIndex));
 	}
 }
 

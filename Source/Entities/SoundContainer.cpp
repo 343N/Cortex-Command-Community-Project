@@ -210,8 +210,10 @@ float SoundContainer::GetLength(LengthOfSoundType type) const {
 
 	float lengthMilliseconds = 0.0f;
 	for (const SoundData* selectedSoundData: flattenedSoundData) {
-		unsigned int length;
-		selectedSoundData->SoundObject->getLength(&length, FMOD_TIMEUNIT_MS);
+		unsigned int length = 0;
+		if (FMOD::Sound* sound = selectedSoundData->GetSound()) {
+			sound->getLength(&length, FMOD_TIMEUNIT_MS);
+		}
 		lengthMilliseconds = std::max(lengthMilliseconds, static_cast<float>(length));
 	}
 
@@ -237,7 +239,8 @@ const SoundData* SoundContainer::GetSoundDataForSound(const FMOD::Sound* sound) 
 	std::vector<const SoundData*> flattenedSoundData;
 	m_TopLevelSoundSet->GetFlattenedSoundData(flattenedSoundData, false);
 	for (const SoundData* soundData: flattenedSoundData) {
-		if (sound == soundData->SoundObject) {
+		// A sound that's playing has already loaded, so there's no need to load any that haven't.
+		if (sound == soundData->GetSoundIfLoaded()) {
 			return soundData;
 		}
 	}
@@ -319,10 +322,15 @@ FMOD_RESULT SoundContainer::UpdateSoundProperties() {
 			soundMode |= FMOD_3D_CUSTOMROLLOFF;
 		}
 
-		result = (result == FMOD_OK) ? soundData->SoundObject->setMode(soundMode) : result;
-		result = (result == FMOD_OK) ? soundData->SoundObject->setLoopCount(m_Loops) : result;
 		m_AttenuationStartDistance = std::clamp(m_AttenuationStartDistance, 0.0F, static_cast<float>(c_SoundMaxAudibleDistance) - soundData->MinimumAudibleDistance);
-		result = (result == FMOD_OK) ? soundData->SoundObject->set3DMinMaxDistance(soundData->MinimumAudibleDistance + m_AttenuationStartDistance, c_SoundMaxAudibleDistance) : result;
+		// Sounds that failed to load have already been reported, and are skipped when playing.
+		FMOD::Sound* sound = soundData->GetSound();
+		if (!sound) {
+			continue;
+		}
+		result = (result == FMOD_OK) ? sound->setMode(soundMode) : result;
+		result = (result == FMOD_OK) ? sound->setLoopCount(m_Loops) : result;
+		result = (result == FMOD_OK) ? sound->set3DMinMaxDistance(soundData->MinimumAudibleDistance + m_AttenuationStartDistance, c_SoundMaxAudibleDistance) : result;
 	}
 	m_SoundPropertiesUpToDate = result == FMOD_OK;
 

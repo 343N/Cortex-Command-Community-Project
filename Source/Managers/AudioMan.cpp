@@ -148,6 +148,8 @@ bool AudioMan::Initialize() {
 void AudioMan::Destroy() {
 	if (m_AudioEnabled) {
 		StopAll();
+		// The background threads load sounds into the audio system, so they have to stop before it's released.
+		ContentFile::StopBackgroundSoundLoading();
 		m_AudioSystem->release();
 		Clear();
 	}
@@ -633,7 +635,12 @@ bool AudioMan::PlaySoundContainer(SoundContainer* soundContainer, int player) {
 	soundContainer->GetTopLevelSoundSet().GetFlattenedSoundData(selectedSoundData, true);
 	float pitchVariationFactor = 1.0F + std::abs(soundContainer->GetPitchVariation());
 	for (const SoundData* soundData: selectedSoundData) {
-		result = (result == FMOD_OK) ? m_AudioSystem->playSound(soundData->SoundObject, channelGroupToPlayIn, true, &channel) : result;
+		// Loads the sound right away if it hasn't finished loading in the background yet. Sounds that failed to load have already been reported, so they're just skipped.
+		FMOD::Sound* sound = soundData->GetSound();
+		if (!sound) {
+			continue;
+		}
+		result = (result == FMOD_OK) ? m_AudioSystem->playSound(sound, channelGroupToPlayIn, true, &channel) : result;
 		result = (result == FMOD_OK) ? channel->getIndex(&channelIndex) : result;
 
 		result = (result == FMOD_OK) ? channel->setUserData(soundContainer) : result;

@@ -99,6 +99,12 @@ namespace RTE {
 		/// @param terrain The SLTerrain to place this TerrainObject on. Ownership is NOT transferred!
 		/// @return Whether the object was successfully placed on the terrain.
 		bool PlaceOnTerrain(SLTerrain* terrain);
+
+		/// Translates the material bitmaps of all TerrainObjects through the
+		/// material mappings of their data modules again.
+		/// Should only be called right after all bitmaps were reloaded from
+		/// disk, since that undoes the translation.
+		static void ReapplyMaterialMappings();
 #pragma endregion
 
 #pragma region Virtual Override Methods

@@ -11,6 +11,7 @@
 #include "MenuMan.h"
 #include "Icon.h"
 #include "GameActivity.h"
+#include "TerrainObject.h"
 #include "System.h"
 
 #include <SDL3/SDL.h>
@@ -1111,6 +1112,7 @@ void UInputMan::HandleSpecialInput() {
 	} else if (FlagLAltState()) {
 		if (KeyPressed(SDLK_F2)) {
 			ContentFile::ReloadAllBitmaps();
+			TerrainObject::ReapplyMaterialMappings();
 			// Alt+Enter to switch resolution multiplier
 		} else if (KeyPressed(SDLK_RETURN)) {
 			g_WindowMan.ToggleFullscreen();

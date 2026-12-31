@@ -3,7 +3,9 @@
 #include "Entity.h"
 #include "ContentFile.h"
 #include "Color.h"
+#include "Constants.h"
 
+#include <array>
 #include <cmath>
 
 namespace RTE {
@@ -115,6 +117,41 @@ namespace RTE {
 		/// Indicates whether or not to use the Material's own color when a pixel of this Material is knocked loose from the terrain.
 		/// @return Whether the Material's color, or the terrain pixel's color should be applied.
 		bool UsesOwnColor() const { return m_UseOwnColor; }
+#pragma endregion
+
+#pragma region Comparison and Mapping
+		/// Gets whether this Material has exactly the same properties as
+		/// another one, ignoring their preset names and indices, meaning they
+		/// can share a slot in the material palette.
+		/// Materials that reference other materials by index (SettleMaterial or
+		/// SpawnMaterial) are never considered identical, since those indices
+		/// are relative to the data module they were defined in, unless both
+		/// are from the same data module.
+		/// @param other The Material to compare with.
+		/// @param sameDataModule Whether both Materials were defined in the
+		/// same data module, so the material indices they reference mean the
+		/// same thing and can be compared. They must not have been translated
+		/// through the data module's material mappings yet.
+		/// @return Whether the Materials have identical properties.
+		bool HasIdenticalProperties(const Material& other, bool sameDataModule = false) const;
+
+		/// Gets how different the physical properties of this Material are from
+		/// another one's. Used to find the closest matching Material when the
+		/// material palette is full.
+		/// @param other The Material to compare with.
+		/// @return How different the physical properties are. 0 means
+		/// physically identical, higher values mean more different.
+		float GetPhysicalDifference(const Material& other) const;
+
+		/// Translates the indices of the materials this Material references
+		/// (SettleMaterial and SpawnMaterial) through the material mappings of
+		/// the data module it was defined in.
+		/// Those indices are relative to that data module, so they need
+		/// translating if the referenced materials ended up in different slots
+		/// of the material palette than they requested.
+		/// @param materialMappings The material mappings of the data module
+		/// this Material was defined in.
+		void ApplyMaterialMappings(const std::array<unsigned char, c_PaletteEntriesNumber>& materialMappings);
 #pragma endregion
 
 #pragma region Operator Overloads

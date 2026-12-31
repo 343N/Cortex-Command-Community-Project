@@ -112,6 +112,10 @@ bool PresetMan::LoadDataModule(const std::string& moduleName, bool official, boo
 		RTEAbort("Failed to find the " + moduleName + " Data Module!");
 		return false;
 	}
+	// Now that all of the module's materials have been added and its material
+	// mappings are complete, translate the material indices its materials
+	// reference.
+	g_SceneMan.ApplyMaterialMappingsToModuleMaterials(GetModuleID(moduleName));
 	newModule = nullptr;
 	return true;
 }
@@ -168,6 +172,10 @@ bool PresetMan::LoadAllDataModules() {
 				return false;
 			}
 		}
+	}
+
+	if (g_SceneMan.GetSubstitutedMaterialCount() > 0) {
+		g_ConsoleMan.PrintString("WARNING: The material palette is full, so " + std::to_string(g_SceneMan.GetSubstitutedMaterialCount()) + " materials were substituted with the closest matching ones! See \"LogLoadingWarning.txt\" for details.");
 	}
 
 	if (g_SettingsMan.IsMeasuringModuleLoadTime()) {

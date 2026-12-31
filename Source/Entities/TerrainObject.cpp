@@ -3,10 +3,62 @@
 #include "SceneMan.h"
 #include "Draw.h"
 #include "FrameMan.h"
+#include "PresetMan.h"
+#include "DataModule.h"
 
+#include <algorithm>
 #include <array>
+#include <unordered_map>
 
 using namespace RTE;
+
+namespace {
+	/// The material bitmaps that were translated through the material mappings
+	/// of their data module, with the ID of that module.
+	/// Bitmaps are cached and shared between terrain objects using the same
+	/// file, so this keeps each one from being translated twice.
+	std::unordered_map<BITMAP*, int> s_TranslatedMaterialBitmaps;
+
+	/// Translates the material indices in a material bitmap through the
+	/// material mappings of a data module.
+	/// @param materialBitmap The material bitmap to translate.
+	/// @param dataModuleID The ID of the data module the bitmap belongs to.
+	void TranslateMaterialBitmap(BITMAP* materialBitmap, int dataModuleID) {
+		const std::array<unsigned char, c_PaletteEntriesNumber>& materialMappings = g_PresetMan.GetDataModule(dataModuleID)->GetAllMaterialMappings();
+		for (int y = 0; y < materialBitmap->h; ++y) {
+			for (int x = 0; x < materialBitmap->w; ++x) {
+				if (const int materialMapping = materialMappings[_getpixel(materialBitmap, x, y)]; materialMapping != 0) {
+					_putpixel(materialBitmap, x, y, materialMapping);
+				}
+			}
+		}
+	}
+
+	/// Translates the material indices in a terrain object's material bitmap
+	/// through the material mappings of the data module the bitmap belongs to,
+	/// if that wasn't done yet.
+	/// Materials that didn't get the material palette slot they requested are
+	/// only reachable through these mappings, so without this they'd be drawn
+	/// into the terrain as the wrong material, or as air.
+	/// @param materialBitmap The material bitmap to translate.
+	/// @param dataModuleID The ID of the data module the bitmap belongs to.
+	void ApplyMaterialMappings(BITMAP* materialBitmap, int dataModuleID) {
+		if (!materialBitmap || bitmap_color_depth(materialBitmap) != 8 || dataModuleID < 0 || dataModuleID >= g_PresetMan.GetTotalModuleCount()) {
+			return;
+		}
+		// While an entity preset is being reloaded, its bitmaps were just read
+		// from disk again, so they always need translating.
+		if (s_TranslatedMaterialBitmaps.contains(materialBitmap) && !g_PresetMan.GetReloadEntityPresetCalledThisUpdate()) {
+			return;
+		}
+		const std::array<unsigned char, c_PaletteEntriesNumber>& materialMappings = g_PresetMan.GetDataModule(dataModuleID)->GetAllMaterialMappings();
+		if (std::all_of(materialMappings.begin(), materialMappings.end(), [](unsigned char materialMapping) { return materialMapping == 0; })) {
+			return;
+		}
+		s_TranslatedMaterialBitmaps[materialBitmap] = dataModuleID;
+		TranslateMaterialBitmap(materialBitmap, dataModuleID);
+	}
+} // namespace
 
 ConcreteClassInfo(TerrainObject, SceneObject, 0);
 
@@ -79,6 +131,7 @@ int TerrainObject::ReadProperty(const std::string_view& propName, Reader& reader
 	MatchProperty("MaterialFile", {
 		reader >> m_MaterialFile;
 		m_MaterialBitmap = m_MaterialFile.GetAsBitmap();
+		ApplyMaterialMappings(m_MaterialBitmap, m_MaterialFile.GetDataModuleID());
 	});
 	MatchProperty("BitmapOffset", {
 		reader >> m_BitmapOffset;
@@ -99,6 +152,12 @@ int TerrainObject::ReadProperty(const std::string_view& propName, Reader& reader
 	});
 
 	EndPropertyList;
+}
+
+void TerrainObject::ReapplyMaterialMappings() {
+	for (const auto& [materialBitmap, dataModuleID]: s_TranslatedMaterialBitmaps) {
+		TranslateMaterialBitmap(materialBitmap, dataModuleID);
+	}
 }
 
 int TerrainObject::Save(Writer& writer) const {

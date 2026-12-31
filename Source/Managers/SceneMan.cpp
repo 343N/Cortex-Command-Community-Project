@@ -1,6 +1,7 @@
 #include "SceneMan.h"
 #include "PostProcessMan.h"
 #include "PresetMan.h"
+#include "DataModule.h"
 #include "FrameMan.h"
 #include "ActivityMan.h"
 #include "CameraMan.h"
@@ -53,6 +54,10 @@ void SceneMan::Clear() {
 	m_MatNameMap.clear();
 	m_apMatPalette.fill(nullptr);
 	m_MaterialCount = 0;
+	m_IdenticalSharedMaterialCount = 0;
+	m_RedefinedMaterialCount = 0;
+	m_SubstitutedMaterialCount = 0;
+	m_TranslatedMaterialCopyCount = 0;
 
 	m_MaterialCopiesVector.clear();
 
@@ -225,44 +230,168 @@ int SceneMan::ReadProperty(const std::string_view& propName, Reader& reader) {
 		              Material* pNewMat = new Material;
 		              ((Serializable*)(pNewMat))->Create(reader);
 
-		              // If the initially requested material slot is available, then put it there
-		              // But if it's not available, then check if any subsequent one is, looping around the palette if necessary
-		              for (int tryId = pNewMat->GetIndex(); tryId < c_PaletteEntriesNumber; ++tryId) {
-			              // We found an empty slot in the Material palette!
-			              if (m_apMatPalette.at(tryId) == nullptr) {
-				              // If the final ID isn't the same as the one originally requested by the data file, then make the mapping so
-				              // subsequent ID references to this within the same data module can be translated to the actual ID of this material
-				              if (tryId != pNewMat->GetIndex())
-					              g_PresetMan.AddMaterialMapping(pNewMat->GetIndex(), tryId, reader.GetReadModuleID());
+		              const int readModuleID = reader.GetReadModuleID();
+		              const int requestedIndex = pNewMat->GetIndex();
 
-				              // Assign the final ID to the material and register it in the palette
-				              pNewMat->SetIndex(tryId);
-
-				              // Ensure out-of-bounds material is unbreakable
-				              if (tryId == MaterialColorKeys::g_MaterialOutOfBounds) {
-					              RTEAssert(pNewMat->GetIntegrity() == std::numeric_limits<float>::max(), "Material with index " + std::to_string(MaterialColorKeys::g_MaterialOutOfBounds) + " (i.e out-of-bounds material) has a finite integrity!\n This should be infinity (-1).");
+		              // The material palette only has 256 slots, which isn't
+		              // enough for every material when many mods are loaded. So
+		              // if an existing material has identical properties, share
+		              // its slot instead of taking up a new one.
+		              // Failing that, take a free slot, preferring the
+		              // requested one. And if the palette is full, substitute
+		              // the existing material with the most similar physical
+		              // properties.
+		              // Materials of official modules always get their own
+		              // slots, since the engine and official content rely on
+		              // some of them being at specific indices (e.g. sand,
+		              // grass, gold).
+		              // Before any of that, a material that its own module
+		              // already added (e.g. because the module includes its
+		              // materials file from several other files) reuses that
+		              // slot, so repeated definitions don't each take up
+		              // another slot.
+		              const bool canShareSlot = readModuleID >= g_PresetMan.GetOfficialModuleCount();
+		              int finalIndex = FindRedefinedMaterialSlot(*pNewMat, readModuleID);
+		              bool sharesExistingSlot = finalIndex >= 0;
+		              if (sharesExistingSlot) {
+			              ++m_RedefinedMaterialCount;
+		              } else if (finalIndex = canShareSlot ? FindIdenticalMaterialSlot(*pNewMat) : -1; finalIndex >= 0) {
+			              sharesExistingSlot = true;
+			              ++m_IdenticalSharedMaterialCount;
+		              } else {
+			              finalIndex = FindFreeMaterialSlot(requestedIndex);
+			              if (finalIndex < 0) {
+				              if (!canShareSlot) {
+					              RTEAbort("Tried to load material \"" + pNewMat->GetPresetName() + "\" of an official module, but the material palette (256 max) is full!");
 				              }
+				              finalIndex = FindClosestMaterialSlot(*pNewMat);
+				              if (finalIndex < 0) {
+					              RTEAbort("Tried to load material \"" + pNewMat->GetPresetName() + "\" but the material palette (256 max) is full, and there's no existing material to substitute it with!");
+				              }
+				              sharesExistingSlot = true;
+				              ++m_SubstitutedMaterialCount;
+				              g_ConsoleMan.AddLoadWarningLogEntry("Material palette is full, so material \"" + pNewMat->GetPresetName() + "\" " + pNewMat->GetFormattedReaderPosition() + " was substituted with the closest matching material \"" + m_apMatPalette.at(finalIndex)->GetPresetName() + "\".");
+			              }
+		              }
 
-				              m_apMatPalette.at(tryId) = pNewMat;
-				              m_MatNameMap.insert(std::pair<std::string, unsigned char>(std::string(pNewMat->GetPresetName()), pNewMat->GetIndex()));
-				              // Now add the instance, when ID has been registered!
-				              g_PresetMan.AddEntityPreset(pNewMat, reader.GetReadModuleID(), reader.GetPresetOverwriting(), objectFilePath);
-				              ++m_MaterialCount;
-				              break;
+		              // If the final ID isn't the same as the one originally requested by the data file, then make the mapping so
+		              // subsequent ID references to this within the same data module can be translated to the actual ID of this material
+		              // A requested index of 0 means no index was requested,
+		              // and must not be mapped, since that would remap air.
+		              if (finalIndex != requestedIndex && requestedIndex != g_MaterialAir) {
+			              g_PresetMan.AddMaterialMapping(requestedIndex, finalIndex, readModuleID);
+		              }
+
+		              // Assign the final ID to the material
+		              pNewMat->SetIndex(static_cast<unsigned char>(finalIndex));
+		              m_MatNameMap.insert(std::pair<std::string, unsigned char>(std::string(pNewMat->GetPresetName()), pNewMat->GetIndex()));
+
+		              if (sharesExistingSlot) {
+			              // The existing material stays in the palette. Still
+			              // add this one as a preset (PresetMan stores a copy
+			              // of it) with the shared ID, so it can be found by
+			              // its own name, e.g. through CopyOf.
+			              g_PresetMan.AddEntityPreset(pNewMat, readModuleID, reader.GetPresetOverwriting(), objectFilePath);
+			              delete pNewMat;
+		              } else {
+			              // Ensure out-of-bounds material is unbreakable
+			              if (finalIndex == MaterialColorKeys::g_MaterialOutOfBounds) {
+				              RTEAssert(pNewMat->GetIntegrity() == std::numeric_limits<float>::max(), "Material with index " + std::to_string(MaterialColorKeys::g_MaterialOutOfBounds) + " (i.e out-of-bounds material) has a finite integrity!\n This should be infinity (-1).");
 			              }
-			              // We reached the end of the Material palette without finding any empty slots.. loop around to the start
-			              else if (tryId >= c_PaletteEntriesNumber - 1)
-				              tryId = 0;
-			              // If we've looped around without finding anything, break and throw error
-			              else if (tryId == pNewMat->GetIndex() - 1) {
-				              // TODO: find the closest matching mateiral and map to it?
-				              RTEAbort("Tried to load material \"" + pNewMat->GetPresetName() + "\" but the material palette (256 max) is full! Try consolidating or removing some redundant materials, or removing some entire data modules.");
-				              break;
-			              }
+
+			              m_apMatPalette.at(finalIndex) = pNewMat;
+			              // The palette entry needs to know its data module, so
+			              // the material indices it references can be
+			              // translated through that module's material mappings
+			              // once it has finished loading.
+			              pNewMat->SetModuleID(readModuleID);
+			              // Now add the instance, when ID has been registered!
+			              g_PresetMan.AddEntityPreset(pNewMat, readModuleID, reader.GetPresetOverwriting(), objectFilePath);
+			              ++m_MaterialCount;
 		              }
 	              });
 
 	EndPropertyList;
+}
+
+int SceneMan::FindFreeMaterialSlot(int requestedIndex) const {
+	// Prefer the requested slot, otherwise check the subsequent ones, looping
+	// around the palette if necessary.
+	for (int offset = 0; offset < c_PaletteEntriesNumber; ++offset) {
+		const int slotIndex = (requestedIndex + offset) % c_PaletteEntriesNumber;
+		if (m_apMatPalette[slotIndex] == nullptr) {
+			return slotIndex;
+		}
+	}
+	return -1;
+}
+
+int SceneMan::FindRedefinedMaterialSlot(const Material& material, int moduleID) const {
+	const std::map<std::string, unsigned char>::const_iterator existingMaterial = m_MatNameMap.find(material.GetPresetName());
+	if (existingMaterial == m_MatNameMap.end()) {
+		return -1;
+	}
+	// The name may lead to a slot that belongs to another module's material, if
+	// this module's material shared it or was substituted with it. Then this
+	// one goes through the same process again instead.
+	const Material* paletteMaterial = m_apMatPalette[existingMaterial->second];
+	if (!paletteMaterial || paletteMaterial->GetModuleID() != moduleID || paletteMaterial->GetPresetName() != material.GetPresetName() || !paletteMaterial->HasIdenticalProperties(material, true)) {
+		return -1;
+	}
+	return existingMaterial->second;
+}
+
+int SceneMan::FindIdenticalMaterialSlot(const Material& material) const {
+	for (int slotIndex = 0; slotIndex < c_PaletteEntriesNumber; ++slotIndex) {
+		if (m_apMatPalette[slotIndex] && IsMaterialSlotShareable(slotIndex) && m_apMatPalette[slotIndex]->HasIdenticalProperties(material)) {
+			return slotIndex;
+		}
+	}
+	return -1;
+}
+
+int SceneMan::FindClosestMaterialSlot(const Material& material) const {
+	int closestSlotIndex = -1;
+	float closestDifference = std::numeric_limits<float>::max();
+	for (int slotIndex = 0; slotIndex < c_PaletteEntriesNumber; ++slotIndex) {
+		if (m_apMatPalette[slotIndex] && IsMaterialSlotShareable(slotIndex)) {
+			if (const float difference = m_apMatPalette[slotIndex]->GetPhysicalDifference(material); difference < closestDifference) {
+				closestDifference = difference;
+				closestSlotIndex = slotIndex;
+			}
+		}
+	}
+	return closestSlotIndex;
+}
+
+void SceneMan::ApplyMaterialMappingsToModuleMaterials(int moduleID) {
+	const DataModule* dataModule = g_PresetMan.GetDataModule(moduleID);
+	if (!dataModule) {
+		return;
+	}
+	const std::array<unsigned char, c_PaletteEntriesNumber>& materialMappings = dataModule->GetAllMaterialMappings();
+	for (Material* material: m_apMatPalette) {
+		if (material && material->GetModuleID() == moduleID) {
+			material->ApplyMaterialMappings(materialMappings);
+		}
+	}
+	// The presets are separate copies of the materials in the palette. Atoms
+	// copy those instead of using the palette, so they need translating too.
+	std::list<Entity*> materialPresets;
+	g_PresetMan.GetAllOfType(materialPresets, "Material", moduleID);
+	for (Entity* materialPreset: materialPresets) {
+		if (Material* material = dynamic_cast<Material*>(materialPreset)) {
+			material->ApplyMaterialMappings(materialMappings);
+		}
+	}
+	// Same for the copies that were made of this module's materials while it
+	// was loading. Copies made of other modules' materials came from presets
+	// that were translated already.
+	for (; m_TranslatedMaterialCopyCount < m_MaterialCopiesVector.size(); ++m_TranslatedMaterialCopyCount) {
+		if (Material* material = m_MaterialCopiesVector[m_TranslatedMaterialCopyCount]; material->GetModuleID() == moduleID) {
+			material->ApplyMaterialMappings(materialMappings);
+		}
+	}
 }
 
 int SceneMan::Save(Writer& writer) const {
